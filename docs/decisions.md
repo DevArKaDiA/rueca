@@ -3,6 +3,7 @@
 <details>
 <summary>Contents</summary>
 
+- [2026-12-26 — Semantic search: CPU first, a core reserve, resumable indexing with an ETA, a model registry (RFC 0007 §18)](#2026-12-26--semantic-search-cpu-first-a-core-reserve-resumable-indexing-with-an-eta-a-model-registry-rfc-0007-18)
 - [2026-11-25 — SQL: held-out parse errors 25.0%; back to `preview`](#2026-11-25--sql-held-out-parse-errors-250-back-to-preview)
 - [2026-11-25 — SQL: a held-out health corpus, chosen before measuring](#2026-11-25--sql-a-held-out-health-corpus-chosen-before-measuring)
 - [2026-11-25 — SQL: mined localization set, three more structural sets, the strict parse-error count; `stable`](#2026-11-25--sql-mined-localization-set-three-more-structural-sets-the-strict-parse-error-count-stable)
@@ -73,6 +74,87 @@
 - [2026-10-20 — Open source, vendor-neutral](#2026-10-20--open-source-vendor-neutral)
 
 </details>
+
+## 2026-12-26 — Semantic search: CPU first, a core reserve, resumable indexing with an ETA, a model registry (RFC 0007 §18)
+
+Design only; no code changes. The owner set four requirements for
+semantic search, judging Rueca as an open-source project rather than by
+any one deployment. RFC 0007 gains §0.1 (the decisions) and §18 (the
+design); RFCs 0001, 0004, 0005 and 0008 are amended to match.
+
+**The owner's decisions:**
+
+1. **CPU first; GPU fully supported, never required.** A CPU is assumed
+   slower and that is accepted. A query is always embedded on the CPU; a
+   GPU or an endpoint only speeds up bulk indexing.
+2. **Use the cores there are, keep one or two free** for the API and the
+   query path.
+3. **No time limit on indexing**, but it must resume and report progress
+   with an ETA from its rate; partial coverage is visible to operators
+   and agents.
+4. **Quality is the deployer's choice**: embedder and reranker presets
+   switched by environment variables; a model change never mixes vector
+   spaces, re-embeds resumably, and the previous vectors keep serving.
+
+**What the code does today** (`main` at `c4fa4ae`), which is why these
+need a design:
+
+- Threads default to every performance or physical core, with no reserve
+  and no container quota (`crates/rueca-embed/src/backend/llama.rs:236`).
+- Queries use the GPU when the build has one
+  (`crates/rueca-query/src/hybrid.rs:119`).
+- Batches of 256 texts are already persisted as they finish
+  (`crates/rueca-index/src/vectors/mod.rs:39`), so a re-run resumes; there
+  is no ETA and no record of a run in progress.
+- Any cache miss publishes a lexical segment first
+  (`crates/rueca-index/src/lib.rs:547`): a preset change answers lexically
+  until the whole re-embed ends.
+- RFC 0007 §8.3 and RFC 0008 §7.11 gave service mode GPU defaults
+  (`qwen3-4b-q4`, `embed` jobs only on `gpu = true` indexers).
+
+**Design choices** (RFC 0007 §18):
+
+- **Thread budget**: bulk threads = usable cores − reserve, where usable
+  follows the container's CPU quota. Reserve 1 for a terminal run and the
+  `indexer` role, 2 where the same machine answers (`all`, `rueca mcp`).
+- **Isolation**: bulk embedding runs in another process, at lower
+  priority; the query model has its own small CPU thread count.
+- **Resumability** stays per batch of 256 texts (batch composition is part
+  of determinism). A progress record adds the rate (a windowed mean of
+  tokens/s) and the ETA; the answer's `retrieval` gains `coverage`.
+- **Publication**: the first publication carries the vectors that exist,
+  the same model's or the previous model's. The switch to a new model
+  happens at full coverage by default.
+- **Registry**: one catalogue of embedders and rerankers, a local GGUF or
+  a models file for anything else, an accelerator endpoint for bulk work.
+  The project gates only its own default preset; other presets are
+  measured and shown.
+- **Service mode**: `embed` jobs on CPU indexers, in their own slot, with
+  a stall timeout instead of a time limit, and chunk objects in the
+  bucket so another indexer can resume.
+
+**Alternatives not taken:**
+
+- *A wall-clock limit on embed jobs* (RFC 0008 §7.8's 30 minutes): a cold
+  CPU embed of 100k symbols is about 4 hours with the default preset
+  *(estimate: 20M tokens at 1,385 tokens/s, the branch measurement on an
+  M4 Pro)*. A stall timeout detects a hung job without punishing a slow
+  one.
+- *Time-based batches* for finer checkpoints: they change batch
+  composition, which RFC 0007 §9 keeps fixed.
+- *A quality floor on every preset*: it would decide the deployer's
+  trade-off for them. The bench reports each preset instead.
+- *Vulkan in release binaries*: it links the system Vulkan loader, so the
+  binary would not start without it. Source builds only, if at all.
+
+**Open** (RFC 0007 §18.10): queries on Metal as an opt-in; provider
+presets, whose queries cannot stay local; the switch threshold and the
+scoring of symbols without a vector; small encoders in the catalogue; the
+organization flip; a reserve for the rest of indexing; Vulkan; priority on
+macOS.
+
+Phasing is four pull requests (RFC 0007 §18.9): A budget, progress and
+coverage; B registry; C rerankers and endpoints; D service mode.
 
 ## 2026-11-25 — SQL: held-out parse errors 25.0%; back to `preview`
 

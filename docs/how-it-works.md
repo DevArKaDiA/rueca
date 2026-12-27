@@ -2293,6 +2293,17 @@ vectors* and *Hybrid search* below). It is opt-in: without `--embed` or
 as before. Graph expansion, a centrality prior and the reranker (phase
 2), organization scope and service mode (phase 3) are follow-ups.
 
+**Planned, not built** (RFC 0007 §18, 2026-12-26). This section describes
+today's behaviour; the amendment changes these parts of it:
+
+- Bulk embedding leaves one or two cores free and runs at a lower
+  priority; queries are always embedded on the CPU.
+- A run writes a progress record with an ETA; `rueca status` and the
+  answer's `retrieval.coverage` show partial coverage.
+- After a code or model change the first publication keeps the vectors
+  that exist, instead of going lexical until the run ends.
+- Embedders and rerankers come from a registry chosen by environment.
+
 **Crate.** `rueca-embed` owns presets, weights and the runtime behind one
 trait, `Embedder` (`embed` of a batch of documents and queries into
 L2-normalized vectors, `model_key`, `dims`, `meta`, `token_count`).
@@ -2312,8 +2323,8 @@ Qwen3-Embedding family (Apache-2.0, official GGUF files):
 |---|---|---:|---|
 | `qwen3-0.6b-q8` | Qwen3-Embedding-0.6B, official `Q8_0` | 1024 (32–1024) | 639 MB — **default** ([decisions](decisions.md)) |
 | `qwen3-0.6b-f16` | same, official `f16` | 1024 (32–1024) | 1,198 MB — reference for rank overlap |
-| `qwen3-4b-q4`, `qwen3-4b-q8` | Qwen3-Embedding-4B, official `Q4_K_M` / `Q8_0` | 2560 | 2,497 / 4,280 MB — GPU |
-| `qwen3-8b-q4`, `qwen3-8b-q8` | Qwen3-Embedding-8B, official `Q4_K_M` / `Q8_0` | 4096 | 4,677 / 8,047 MB — GPU, service mode |
+| `qwen3-4b-q4`, `qwen3-4b-q8` | Qwen3-Embedding-4B, official `Q4_K_M` / `Q8_0` | 2560 | 2,497 / 4,280 MB — slow on a CPU, a GPU is advised |
+| `qwen3-8b-q4`, `qwen3-8b-q8` | Qwen3-Embedding-8B, official `Q4_K_M` / `Q8_0` | 4096 | 4,677 / 8,047 MB — slow on a CPU, a GPU is advised |
 
 Each preset pins the file's URL at an upstream revision, its sha256 and
 size, the quantization, the width with its Matryoshka range, the context
