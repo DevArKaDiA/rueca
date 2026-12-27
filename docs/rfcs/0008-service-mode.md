@@ -2,7 +2,12 @@
 
 - **Status:** Draft; phases 0–2 (§10.1–§10.3) are implemented
 - **Created:** 2026-11-17
-- **Updated:** 2026-11-18
+- **Updated:** 2026-12-26
+- **Amended:** 2026-12-26 — embeddings are CPU-first: `embed` jobs run on
+  CPU indexers with a core reserve, without a time limit, resumably; a GPU
+  or an endpoint is optional; the query role never embeds in bulk (§4.2,
+  §4.3, §4.4, §5.7, §7.8, §7.11, §10; design in
+  [RFC 0007](0007-semantic-search.md) §18)
 - **Depends on:** [RFC 0001](0001-architecture.md) (§8 storage, §13 security, §14 deployment modes),
   [RFC 0004](0004-quality-and-benchmark.md) (latency floor), [RFC 0005](0005-agent-responses.md) (envelope, pinned ids, `repo` /
   `ref`), [RFC 0006](0006-org-graph.md) (organization layer, refs, generations), [RFC 0007](0007-semantic-search.md)
@@ -66,6 +71,8 @@ on HTTP.
 9. **Embeddings optional**: an `embed` job kind on GPU indexers or an
    endpoint the deployment runs; CPU-only deployments serve lexical search
    fully; `[retrieval].allow_remote = false` by default.
+   *(Amended 2026-12-26, §7.11: `embed` jobs run on CPU indexers by
+   default; a GPU or an endpoint only makes them faster.)*
 10. **One organization per deployment**, measured by a service harness
     whose differential test requires answers byte-equal to local mode.
 
@@ -163,6 +170,11 @@ one process.
 
 ### 4.2 What runs where
 
+> [!NOTE]
+> *Amended 2026-12-26 ([RFC 0007](0007-semantic-search.md) §18.3): the
+> `embed` row no longer needs a GPU. The `query` role loads the embedder
+> for queries only, on the CPU, and never embeds in bulk.*
+
 | Component | `query` | `indexer` | `all` |
 |---|---|---|---|
 | `/mcp` (Streamable HTTP, auth, visibility, deadline) | yes | no | yes |
@@ -171,7 +183,7 @@ one process.
 | Generation watcher (`org.json`, 5 s) and disk cache | yes | no | yes |
 | Job leasing, git mirrors, `rueca index-worker` children, facts cache | no | yes | yes |
 | Organization updater (reconcile, polling, generations, GC) | no | while holding `leases/org-updater.json` | yes |
-| `embed` jobs (§7.11) | no | if `gpu = true` or a remote endpoint | same |
+| `embed` jobs (§7.11) | no | if `[retrieval] preset` is set and `[indexing.embed] enabled`; CPU by default | same |
 | Code-host credentials | never | yes | yes |
 | Object storage writes | `reads/*` only (§5.8) | §9.4 | §9.4 |
 
@@ -180,6 +192,12 @@ one process.
 index`, `rueca query` and `rueca mcp` keep their local behaviour.
 
 ### 4.3 Images
+
+> [!NOTE]
+> *Amended 2026-12-26 ([RFC 0007](0007-semantic-search.md) §18.2): the CPU
+> image is the reference and runs `embed` jobs. The CUDA variant is an
+> optional accelerator image; only the CPU image is built today
+> (`Dockerfile`, `.github/workflows/container.yml`).*
 
 | Variant | Base | Binary | Size |
 |---|---|---|---|
@@ -202,6 +220,13 @@ read-only root filesystem, with volumes for `cache_dir`, `mirror_dir` and
 `facts_dir`.
 
 ### 4.4 Configuration
+
+> [!NOTE]
+> *Amended 2026-12-26 (§7.11): `[indexing] gpu` is replaced by
+> `[indexing.embed]`, and the example's `preset = "qwen3-4b-q4"` is not a
+> default: unset, embedding is off; set, any preset runs on a CPU. Every
+> key has an environment variable ([RFC 0007](0007-semantic-search.md)
+> §18.3, §18.5).*
 
 TOML, `deny_unknown_fields` like `rueca-org.toml`
 (`crates/rueca-index/src/org.rs:55-69`). Secrets are environment
@@ -477,6 +502,9 @@ bench organization's measured time to ready exceeds 60 s.
 - **Vectors**: RFC 0007 §5.5's content-addressed cache moves to
   `vectors/<embed key>/`, format unchanged (f16, 204.8 MB per 100k
   vectors at 1024 dimensions); embedding indexers mirror it locally.
+  *(Amended 2026-12-26, §7.11: the local cache is append-only shard files,
+  which an object store cannot append to; the bucket holds immutable
+  chunk objects instead.)*
 
 ### 5.8 Garbage collection
 
@@ -1195,6 +1223,11 @@ warm re-index *(derived)*.
 
 ### 7.8 Failure isolation
 
+> [!NOTE]
+> *Amended 2026-12-26 (§7.11): the `RLIMIT_CPU` and wall-clock limits below
+> apply to `index` children. An `embed` child has neither: a CPU embed may
+> run for hours. It is killed only when it stalls.*
+
 Today extraction runs in process: each file under `catch_unwind`
 (`lib.rs:525-544`), the resolver too (`lib.rs:324-325`), per-file
 `Budget { max_bytes: 2 MiB, max_parse_time: 5 s, max_depth: 512 }`
@@ -1287,6 +1320,12 @@ reference if phase 4 builds them.
 
 ### 7.11 Embeddings
 
+> [!NOTE]
+> *Amended 2026-12-26 by the owner's decisions in
+> [RFC 0007](0007-semantic-search.md) §0.1. "As amended" below replaces
+> the GPU-centric items of the list (the second, third and fourth, and
+> "a small CPU preset is opt-in"); the list is kept for history.*
+
 RFC 0007 §5.6 publishes lexically first, then embeds. Here:
 
 - after an `index` job publishes a snapshot without vectors for the
@@ -1309,6 +1348,50 @@ RFC 0007 §5.6 publishes lexically first, then embeds. Here:
 - **Recorded:** `[retrieval].allow_remote = false` by default; code leaves
   the deployment only when the operator sets it with a `remote:` preset
   outside it (RFC 0007 §15 open question 8, for service mode).
+
+**As amended (2026-12-26): CPU-first `embed` jobs.** Not implemented;
+`JobKind::Embed` exists and is never leased
+(`crates/rueca-service/src/jobs.rs:61`, `indexer.rs:397`).
+
+- **Who takes them.** Any indexer whose deployment sets `[retrieval]
+  preset`, on its CPU. `[indexing.embed] backend = "auto"` uses a GPU the
+  image supports; an accelerator endpoint is the other option (RFC 0007
+  §18.6). No default preset is GPU-sized.
+- **Their own slot.** `[indexing.embed] jobs = 1` *(default)* is apart
+  from `[indexing] jobs`, so an hours-long embed never holds back an
+  `index` job and §8.1's push → queryable floor.
+- **Thread budget.** The child uses `usable − reserve` threads at a lower
+  priority: reserve 1 for `indexer`, 2 for `all` (RFC 0007 §18.3). Keys:
+  `threads`, `reserve_cores`, `nice`.
+- **No time limit.** The child has no `RLIMIT_CPU` and no wall clock
+  (§7.8). It is killed when no batch has been persisted for
+  `stall_timeout = "30m"` *(default)*; the job then fails and backs off
+  (§7.5 rule 5).
+- **Resumable across indexers.** Finished batches are uploaded as
+  immutable chunk objects, `vectors/<embed key>/chunks/<hash>.rvc`
+  (`Create`), every `checkpoint = "5m"` *(default)* and at the end. An
+  indexer that takes the job over lists them, fills its local cache and
+  embeds only the misses. A crash loses at most one checkpoint interval.
+- **Idempotent.** Vectors are keyed by content (RFC 0007 §5.4): two
+  indexers on one job after a lost lease write the same keys, and the
+  second publication's catalog CAS stops (§7.5 rule 6).
+- **Progress.** Each lease renewal (every 5 min, §7.5 rule 3) writes
+  `progress` into the job object: units, tokens, rate and `eta_s`, the
+  record of RFC 0007 §18.4. No extra write is added.
+- **Backoff counts stalls, not length.** `attempts` returns to 0 whenever
+  a run advanced `progress.units` since the previous attempt.
+- **Operators** read `/status` (per job and backlog ETA) and the
+  `rueca_embed_*` metrics; agents read `retrieval.coverage` (RFC 0007
+  §18.4).
+- **The `query` role** loads the query model on the CPU and never embeds
+  in bulk. Weights come from `RUECA_MODEL_DIR`, filled by `rueca models
+  pull` (an init step); a replica without them answers lexically with a
+  warning. During a model switch it needs both models' weights.
+- **Model switch.** The organization's model is recorded in its
+  generation. Members keep serving the previous model's vectors while the
+  new ones accumulate, then flip together (RFC 0007 §18.5). An indexer
+  configured with another model refuses `embed` jobs.
+- **Privacy** is unchanged: `allow_remote = false` by default.
 
 ### 7.12 Backpressure
 
@@ -1457,12 +1540,17 @@ repository names. Code reaches an embedding provider only with
 
 ## 10. Phasing
 
+> [!NOTE]
+> *Amended 2026-12-26: phase 3's embeddings are CPU-first (§7.11). It is
+> pull request D of [RFC 0007](0007-semantic-search.md) §18.9 and needs A
+> and B first. Inventory discovery and the cost report are unchanged.*
+
 | Phase | Delivers | Acceptance |
 |---|---|---|
 | 0. Storage abstraction, CAS catalog — **implemented (§10.1)** | `Storage` trait (local, `object_store`); per-repository catalogs; CAS pointer; local file lock; mark-and-sweep GC with grace; `packs` in segment meta; 64-bit id suffixes | Local-mode tests and bench numbers unchanged; the store round-trips through the in-memory `object_store`; two concurrent indexers never lose a registration (test); GC never deletes a referenced object (test); `rueca status` works against a bucket |
 | 1. `rueca serve`, query path — **implemented (§10.2)** | MCP over HTTP, stateless; static tokens + OIDC; visibility rules; deadline; rate limits; health, readiness, metrics, traces, `/status`; configuration file; Dockerfiles and image workflow; disk cache | Three MCP clients (Claude Code, VS Code, Cursor) complete `search_symbols` → `get_symbol` → `trace` over HTTP; differential test service == local; unauthenticated → 401 with PRM; a principal without rules sees an empty organization; lexical p95 ≤ 100 ms on the organization suite; time to ready reported |
 | 2. Indexer role — **implemented (§10.3)** | Jobs and leases; reconciler; mirrors and filtered fetch; webhooks for three hosts; adaptive polling; refs lifecycle and expiry; `rueca index-worker`; updater lease | Organization suite indexed from URLs by 1 and 4 indexers with equal results; push → queryable p95 ≤ 5 min; a looping-parser fixture fails only its job; duplicate webhooks coalesce (test); a taken lease never corrupts the catalog (test); a PR ref expires by policy (test) |
-| 3. Embeddings and inventory | `embed` jobs on GPU indexers or a self-run endpoint; vector cache in the bucket; inventory discovery for the three hosts; cost report | Organization suite embedded on one GPU within RFC 0007 §5.6's estimate band; a CPU-only deployment serves lexical with the envelope's `lexical` list; inventory adds and removes repositories on reconcile (test); cost per repository reported |
+| 3. Embeddings and inventory | `embed` jobs on CPU indexers with a core reserve, in their own slot, resumable, with an ETA (§7.11); a GPU or an endpoint optional; vector chunks in the bucket; inventory discovery for the three hosts; cost report | A CPU-only `all` deployment embeds the organization suite while lexical p95 ≤ 100 ms and push → queryable p95 ≤ 5 min hold; an indexer killed mid-job loses at most one checkpoint and another resumes (test); `/status` shows the ETA and the envelope the coverage; inventory adds and removes repositories on reconcile (test); cost per repository reported |
 | 4. Scale, on measured need | Hotcache / range reads; shared segment writes or delta segments; pack compaction; a Postgres catalog if CAS contention is measured; ANN threshold (RFC 0007 phase 3) | Each starts on its trigger: time to ready > 60 s; ref re-index cost; pack live fraction; `rueca_cas_conflicts_total`; scope above RFC 0007 §6.4's threshold |
 
 ### 10.1 Phase 0 — implemented
@@ -1767,6 +1855,8 @@ Phase 4 candidates:
   local ones (§5.5, §5.9).
 - **RFC 0007 §8.3** — the service-mode line is realised by `embed` jobs on
   GPU indexers or a self-run `remote:openai-compatible` endpoint (§7.11).
+  *Amended 2026-12-26: on CPU indexers by default; RFC 0007 §18 supersedes
+  that line's GPU defaults.*
   **§15 open question 8** — `allow_remote = false` is also the service
   default, set in `rueca-service.toml`.
 
