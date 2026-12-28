@@ -1899,7 +1899,7 @@ API or cannot be resumed. D needs A and B. C is independent of D.
 
 ### 18.10 Open questions
 
-Seven were decided by the owner on 2026-12-27; one stays open.
+Eight were decided by the owner on 2026-12-27; one stays open.
 
 1. ~~**Queries on Apple silicon:** CPU always, or an opt-in GPU path?~~
    Decided (§18.2): `RUECA_EMBED_QUERY_BACKEND`, default `cpu`; `auto` is
@@ -1921,7 +1921,8 @@ Seven were decided by the owner on 2026-12-27; one stays open.
    feature only, with no CI job for now.
 8. **Priority on macOS.** Niceness against a QoS class (§18.3). Open;
    owned by PR A, decided by its measurement.
-9. **Non-commercial models as compiled-in presets** (new, 2026-12-27).
-   The Jina code embedders score above the default but are CC-BY-NC-4.0,
-   which RFC 0002 §2 avoids entirely (§18.5). Keep them reachable only as
-   custom models, or amend that policy to allow flagged, opt-in entries?
+9. ~~**Non-commercial models as compiled-in presets.**~~ Decided
+   (2026-12-27): no. RFC 0002 §2 stands: the project ships and recommends
+   no CC-BY-NC preset. The Jina code embedders stay reachable only as
+   custom models (`RUECA_EMBED_MODEL`, §18.5), on the deployer's own
+   licence terms.
