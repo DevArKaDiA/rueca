@@ -230,32 +230,12 @@ fn backend_kind(gpu: bool) -> Backend {
     }
 }
 
-/// Physical performance cores: on Apple silicon the efficiency cores slow
-/// a CPU run down (measured in phase 0: 10 threads 1,254 tokens/s, 14
-/// threads 500 on an M4 Pro), elsewhere every physical core.
+/// Every usable core ([`crate::budget::Cores::usable`]): performance
+/// cores on Apple silicon, where the efficiency cores slow a CPU run down
+/// (measured in phase 0: 10 threads 1,254 tokens/s, 14 threads 500 on an M4
+/// Pro), physical cores elsewhere, and never more than the affinity mask
+/// or the container's CPU quota allow. Callers that embed in bulk pass
+/// their own count, with a reserve (RFC 0007 §18.3).
 fn default_threads() -> usize {
-    performance_cores().unwrap_or_else(num_cpus::get_physical)
-}
-
-#[cfg(target_os = "macos")]
-fn performance_cores() -> Option<usize> {
-    let mut value: libc::c_int = 0;
-    let mut size = std::mem::size_of::<libc::c_int>();
-    // SAFETY: the name is a NUL-terminated C string, `value` / `size`
-    // describe a writable `c_int`, and no new value is set.
-    let rc = unsafe {
-        libc::sysctlbyname(
-            c"hw.perflevel0.physicalcpu".as_ptr(),
-            (&raw mut value).cast(),
-            &raw mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    usize::try_from(value).ok().filter(|&n| rc == 0 && n > 0)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn performance_cores() -> Option<usize> {
-    None
+    crate::budget::Cores::detect().usable()
 }

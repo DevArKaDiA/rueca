@@ -8,12 +8,22 @@
 //! alpha = 0.5                # hybrid fusion weight of BM25
 //! fusion_n = 100             # candidates per list before fusion
 //! normalization = "minmax"   # or "theoretical"
+//! threads = 8                # bulk embedding threads (RFC 0007 §18.3)
+//! reserve_cores = 1          # cores bulk embedding leaves free
+//! query_threads = 4          # threads of the query-time embedder
+//! query_backend = "cpu"      # or "auto" (the build's GPU)
+//! nice = 10                  # niceness added to a bulk process; 0: none
+//! backend = "auto"           # bulk backend: "auto" or "cpu"
 //! ```
 //!
 //! Every key is optional. Command-line arguments and environment variables
-//! (`RUECA_EMBED`, `RUECA_EMBED_PRESET`, and the experiment knobs
-//! `RUECA_FUSION_ALPHA`, `RUECA_FUSION_N`, `RUECA_FUSION_NORM`) take
-//! precedence over the file, and the file over the built-in defaults.
+//! (`RUECA_EMBED`, `RUECA_EMBED_PRESET`, the thread budget's
+//! `RUECA_EMBED_THREADS`, `RUECA_EMBED_RESERVE_CORES`,
+//! `RUECA_EMBED_QUERY_THREADS`, `RUECA_EMBED_QUERY_BACKEND`,
+//! `RUECA_EMBED_NICE`, `RUECA_EMBED_BACKEND` ([`crate::budget`]), and the
+//! experiment knobs `RUECA_FUSION_ALPHA`, `RUECA_FUSION_N`,
+//! `RUECA_FUSION_NORM`) take precedence over the file, and the file over
+//! the built-in defaults.
 //!
 //! The file **never enables embedding** by itself: `rueca index` embeds
 //! only with `--embed[=PRESET]` or `RUECA_EMBED` set (RFC 0007 §8.3); the
@@ -45,6 +55,18 @@ pub struct RetrievalConfig {
     /// Score normalization before fusion: `minmax` (default) or
     /// `theoretical`.
     pub normalization: Option<String>,
+    /// Threads of bulk embedding, used as given (RFC 0007 §18.3).
+    pub threads: Option<usize>,
+    /// Cores bulk embedding leaves free.
+    pub reserve_cores: Option<usize>,
+    /// Threads of the query-time embedder.
+    pub query_threads: Option<usize>,
+    /// Backend of the query-time embedder: `cpu` (default) or `auto`.
+    pub query_backend: Option<String>,
+    /// Niceness added to a bulk embedding process; 0 disables.
+    pub nice: Option<i32>,
+    /// Backend of bulk embedding: `auto` (default) or `cpu`.
+    pub backend: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
