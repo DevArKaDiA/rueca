@@ -109,8 +109,9 @@ entry below; RFC 0007 §18 and RFC 0008 §7.11 now state them as decided.
   score on its card and community GGUF files only.
 - **Recorded:** the Apache-2.0 model is a candidate preset to measure. The
   two non-commercial ones are measured as custom models and stay out of
-  the compiled-in catalogue until the owner decides whether RFC 0002 §2
-  admits flagged, opt-in entries (RFC 0007 §18.10, question 9).
+  the compiled-in catalogue: RFC 0002 §2 stands and no flagged, opt-in
+  CC-BY-NC preset is admitted (decided 2026-12-27, RFC 0007 §18.10,
+  question 9).
 
 ## 2026-12-26 — Semantic search: CPU first, a core reserve, resumable indexing with an ETA, a model registry (RFC 0007 §18)
 
