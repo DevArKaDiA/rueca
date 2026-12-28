@@ -386,6 +386,43 @@ the whole result (both variants) to `--json`:
   the two top-10 function lists (both empty: 1). RFC 0007 §3.3 (int4 vs
   F16, floor 0.9) and §6.3 (dimensions) read it.
 
+### Query latency while a bulk embed runs (RFC 0007 §18.8)
+
+`scripts/embed_load.py` (standard library only, no bench package needed)
+measures the floor of RFC 0007 §18.9: hybrid p95 ≤ 300 ms and lexical p95 ≤
+100 ms on a warm `rueca mcp` while `rueca index --embed` embeds another
+repository on the same machine.
+
+```sh
+cargo build --release -p rueca
+rueca models pull qwen3-0.6b-q8
+python3 -I bench/scripts/embed_load.py --bin target/release/rueca \
+    --served /path/to/repo-a --bulk /path/to/repo-b \
+    --bulk-env RUECA_EMBED_BACKEND=cpu            # the CPU case on a machine with a GPU
+```
+
+It indexes `--served` with vectors in a temporary store, warms the server
+up, times `--queries` (200) hybrid and as many lexical `search_symbols`
+calls with nothing else running (`idle`), starts the bulk run with a cold
+vector cache of its own, and times the same calls again once its first
+batch is durable (`loaded`); the bulk run is then interrupted. The output
+is one JSON object: host, settings, p50 / p95 / p99 / max per mode and
+phase, and the bulk run's rate.
+
+- `--bulk-env K=V` and `--server-env K=V` set the budget variables
+  (`RUECA_EMBED_RESERVE_CORES`, `RUECA_EMBED_NICE`,
+  `RUECA_EMBED_QUERY_THREADS`, …); `--bulk-prefix "taskpolicy -c utility"`
+  starts the bulk run under another command; `--interval` paces the calls;
+  `--served-vectors DIR` keeps the served repository's vectors between
+  runs.
+- On macOS a call made while the operating system held either process in
+  its background band (an App Nap of the application that started them:
+  scheduling priority 4, efficiency cores only) is counted in `throttled`
+  and left out of the percentiles; `all` keeps every call.
+
+The numbers recorded for PR A are in `docs/decisions.md` (2026-12-27).
+Reported, never part of `check`: they depend on the host.
+
 ### Sharing a cache between checkouts
 
 `RUECA_BENCH_CACHE` moves the whole cache. `RUECA_BENCH_SHARED_CACHE` points at

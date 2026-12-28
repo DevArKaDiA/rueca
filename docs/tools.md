@@ -453,10 +453,30 @@ weight (hybrid only); `lexical` the repositories ranked without vectors;
 unreadable vectors). Empty fields are omitted: a lexical call has
 `{"mode": "lexical"}`. The text rendering does not change.
 
-Planned, not built ([RFC 0007](rfcs/0007-semantic-search.md) §18.4):
-`coverage`, the share of the selected symbols that have a vector (omitted
-at 1), and locally `eta_s`, the seconds until an embedding in progress
-completes.
+While vectors are being embedded the answer says how complete they are
+([RFC 0007](rfcs/0007-semantic-search.md) §18.4):
+
+```json
+"retrieval": {"mode": "hybrid", "model": "qwen3-0.6b-q8:3f9a1c2b", "alpha": 0.5,
+              "coverage": 0.962, "eta_s": 540}
+```
+
+- `coverage` is the share of the selected symbols that have a vector, out
+  of those that can have one (callables, types, Markdown sections), 3
+  significant digits, never rounded up to 1. It is **omitted when
+  complete**, and when no selected snapshot has embedding enabled: a plain
+  lexical store still answers `{"mode": "lexical"}`.
+- `eta_s` is the seconds until an embedding in progress completes, from
+  the store's local progress record. It is omitted when nothing is running
+  (an interrupted or failed run has a `coverage` and no `eta_s`) and in
+  service mode, where operators read `/status`.
+- In a `hybrid` answer with `coverage` below 1 (a file changed and its new
+  symbols are being embedded), the symbols without a vector are ranked by
+  BM25 alone, the rule of `retrieval.lexical` applied per symbol; the rest
+  are fused as usual. `semantic` searches only the vectors that exist.
+- A lexical answer given while the **first** embed of a repository runs is
+  `{"mode": "lexical", "coverage": 0.055, "eta_s": 14950}`: semantic
+  ranking is on its way. An explicit `mode: "lexical"` reports neither.
 
 Results, grouped by snapshot and file in rank order (a group sits where its
 best result ranks):

@@ -2293,17 +2293,14 @@ vectors* and *Hybrid search* below). It is opt-in: without `--embed` or
 as before. Graph expansion, a centrality prior and the reranker (phase
 2), organization scope and service mode (phase 3) are follow-ups.
 
-**Planned, not built** (RFC 0007 §18, 2026-12-26). This section describes
-today's behaviour; the amendment changes these parts of it:
-
-- Bulk embedding leaves one or two cores free and runs at a lower
-  priority; queries are embedded on the CPU unless
-  `RUECA_EMBED_QUERY_BACKEND=auto`.
-- A run writes a progress record with an ETA; `rueca status` and the
-  answer's `retrieval.coverage` show partial coverage.
-- After a code or model change the first publication keeps the vectors
-  that exist, instead of going lexical until the run ends.
-- Embedders and rerankers come from a registry chosen by environment.
+**The CPU-first amendment** (RFC 0007 §18, 2026-12-26) is built in four
+parts. The first is in (*CPU-first runtime* below): a thread budget with a
+core reserve and a lower priority for bulk embedding, queries embedded on
+the CPU, a progress record with an ETA, `retrieval.coverage`, and a first
+publication that keeps the vectors that exist. Still **planned, not
+built**: the model registry (embedders and rerankers chosen by
+environment, switching without mixing vector spaces), rerankers and
+endpoints, and embedding in service mode.
 
 **Crate.** `rueca-embed` owns presets, weights and the runtime behind one
 trait, `Embedder` (`embed` of a batch of documents and queries into
@@ -2364,8 +2361,10 @@ re-normalized.
 
 The batch order is fixed by content: inputs are sorted by token length, then
 BLAKE3 of the text, and results are returned in input order. Threads default
-to the performance cores (on Apple silicon the efficiency cores slow a CPU
-run down by half).
+to the usable cores: the performance cores on Apple silicon (the efficiency
+cores slow a CPU run down by half), the physical cores elsewhere, and never
+more than the CPU affinity mask or a container's CPU quota allow. Bulk
+embedding leaves a reserve (*CPU-first runtime*).
 
 **Identity and audit** (RFC 0007 §5.4, §9).
 
@@ -2444,14 +2443,18 @@ vectors pass after resolution:
 
    Otherwise:
 
-   - The lexical segment is published and registered first (queries are
-     lexical meanwhile);
+   - A first segment is published and registered. On a cold embed (the
+     snapshot it replaces had no vectors of this model) it is lexical, and
+     queries are lexical meanwhile. When the replaced snapshot had vectors
+     of the same model, it carries the cached vectors of the unchanged
+     symbols and lists the others in `vectors.missing`: queries stay
+     hybrid (*CPU-first runtime*);
    - The misses are embedded in batches of 256 texts in key order (each
      batch appended to the cache as it finishes, so an interrupted run
      resumes);
    - The snapshot is published again: the bundle's components copied byte
      for byte, `meta` with a new segment id, plus the `vectors.*`
-     components; the catalog entry is swapped to it and the lexical file
+     components; the catalog entry is swapped to it and the first file
      deleted.
 
    Copying beats appending to the file: a published segment is never
@@ -2459,8 +2462,10 @@ vectors pass after resolution:
    milliseconds next to minutes of embedding.
 
 `IndexReport.vectors` (and the `vectors:` line of `rueca index`) gives the
-units, how many were cached and embedded, tokens, time and the number of
-publications; progress (`embedded n of m`, tokens/s) is logged at `info`.
+units, how many were cached and embedded, tokens, time, the number of
+publications and how many vectors the first one kept; progress is one line
+rewritten in place on a terminal and an `info` log line per batch
+elsewhere (*CPU-first runtime*).
 An enabled run is an explicit request: missing weights are an error naming
 `rueca models pull`, raised before anything is published; nothing is
 downloaded (`rueca models pull` is the only command that downloads).
@@ -2471,7 +2476,10 @@ the MCP server's auto-index and service mode stay lexical for now.
 **Segment vectors.** `vectors.meta` (JSON: the audit record above plus
 `dims`, `rows`, `encoding: "i8"`, the segment's model key and the embedded
 labels), `vectors.nodes` (`[u32]`, ascending), `vectors.keys` (`[[u8; 32]]`),
-`vectors.scale` (`[f32]`) and `vectors.data` (`[i8; rows × dims]`). The
+`vectors.scale` (`[f32]`) and `vectors.data` (`[i8; rows × dims]`); a
+partly covered segment adds `vectors.missing` (`[u32]`, ascending: the
+nodes that can have a vector and have none yet), which a fully covered one
+never has. The
 cache keeps the model's full width; the segment stores `dims` components
 (`[retrieval] dims`, default the full width): truncated, re-normalized
 (Matryoshka) and quantized with one scale per row (`max |x| / 127`), so a
@@ -2549,6 +2557,117 @@ HNSW (`usearch`, f16) answered in 0.15 / 0.36 / 0.6–0.8 ms but with recall
 
 Embedding the query (about 40 ms) dominates either way, so HNSW is deferred
 to organizations of several million vectors in service mode (RFC 0007 §6.4).
+
+**CPU-first runtime** (RFC 0007 §18.2–§18.4). A CPU is the reference
+backend: every build embeds and answers on one, and a GPU only speeds bulk
+indexing up.
+
+*Thread budget* (`rueca_embed::budget`). `usable` is the smaller of the
+performance cores (Apple silicon; physical cores elsewhere) and
+`std::thread::available_parallelism()`, which follows the CPU affinity mask
+and, on Linux, the cgroup CPU quota: a container limited to 4 CPUs on a
+64-core host counts 4. Bulk embedding uses `max(1, usable − reserve)`
+threads:
+
+| Who embeds | Reserve | Niceness added |
+|---|---:|---:|
+| `rueca index --embed` | 1 | 10 |
+| `rueca mcp` (auto-index; it does not embed yet) | 2 | 10 |
+| `rueca serve --role indexer` (it does not embed yet) | 1 | 10 |
+| `rueca serve --role all` | 2 | 10 |
+| `rueca embed` (a measurement tool) | 0 | 0 |
+
+| Variable | `[retrieval]` key | Meaning |
+|---|---|---|
+| `RUECA_EMBED_THREADS` | `threads` | Bulk threads, used as given: the reserve is not subtracted, and a count above `usable` warns |
+| `RUECA_EMBED_RESERVE_CORES` | `reserve_cores` | The reserve |
+| `RUECA_EMBED_NICE` | `nice` | Niceness added to the bulk process (0–19; 0 leaves it alone) |
+| `RUECA_EMBED_BACKEND` | `backend` | `auto` (the build's GPU when it initializes) or `cpu` |
+| `RUECA_EMBED_QUERY_THREADS` | `query_threads` | Threads of the query-time embedder, default `min(4, usable)` |
+| `RUECA_EMBED_QUERY_BACKEND` | `query_backend` | `cpu` (default) or `auto` |
+
+A command-line argument wins over the environment, the environment over
+the file. An invalid value is an error before anything is indexed. In
+`rueca serve --role all` the same reserve applies to the rest of indexing:
+`[indexing] threads = 0` means `usable − reserve` worker threads there,
+every core in `--role indexer`.
+
+*Isolation of the query path.* Three mechanisms:
+
+1. Bulk embedding is its own process (`rueca index`). One embedder
+   serializes its calls, so in one process a question would wait for a
+   batch of 256 texts.
+2. That process lowers its priority (`setpriority`, once, before the model
+   loads) so a query thread that needs a core gets it. On macOS only
+   niceness is used: a utility QoS class cuts CPU throughput by 80% and a
+   background class confines the threads to the efficiency cores
+   ([decisions](decisions.md), 2026-12-27).
+3. The query embedder runs on the CPU with its own few threads, at normal
+   priority, whatever embedded the documents: keys exclude the backend, so
+   Metal vectors are searched with a CPU query vector.
+
+*Resuming.* A batch of 256 texts is durable once appended (fsync) and its
+key is BLAKE3(embed key ‖ text), so a second run, or two runs at once,
+write the same keys and skip those present. A crash, `SIGKILL` or power
+loss costs at most the batch in flight. `SIGINT` and `SIGTERM` during the
+pass finish the batch, mark the progress record `interrupted` and exit with
+status 130 (a second signal, or one outside the pass, ends the process at
+once). Resuming is running the same command: the lexical index is repeated
+(the facts cache makes it cheap) and only the misses are embedded.
+
+*Progress record.* `<store>/progress/embed-<entry>.json`, one per catalog
+entry (`<entry>` = 16 hex digits of BLAKE3 of the entry's root), replaced
+atomically after every batch:
+
+```json
+{"format": 1, "state": "running", "root": "/src/app",
+ "preset": "qwen3-0.6b-q8", "model_key": "3f9a1c2b…", "backend": "cpu",
+ "threads": 9,
+ "units": {"total": 93210, "cached": 1024, "embedded": 4096},
+ "tokens": {"done": 812330, "remaining_est": 17650000},
+ "rate": {"tokens_per_s": 1180.4, "window_s": 300},
+ "eta_s": 14950, "started_at": 1798243200, "updated_at": 1798243890,
+ "pid": 48211}
+```
+
+- `state` is `running`, `interrupted`, `failed` (with `error`) or `done`. A
+  `running` record older than 10 minutes whose process is gone reads as
+  `interrupted`. Indexing the root without `--embed` removes the record.
+- The rate is an exponentially weighted mean of tokens/s per batch (weight
+  `1 − exp(−Δt / 5 min)`) over the time spent embedding only: not the model
+  load, not the cache lookup.
+- Remaining tokens are estimated: characters left ÷ the characters per
+  token seen so far (3.5 before the first batch), each text capped at the
+  token budget. Batches are in key order, which is hash order, so the
+  batches done are a uniform sample of the whole.
+- `eta_s` = remaining tokens ÷ rate, `null` until 3 batches or 60 s. It
+  assumes the current rate holds and covers this snapshot's pass only.
+
+Where it shows: one line rewritten in place on a terminal (`vectors: 5,120
+/ 93,210 symbols (5.5%) · 1,180 tok/s · 9 threads cpu · ETA 4 h 09 min`);
+`coverage`, `tokens_per_sec` and `eta_s` on the `info` line per batch
+elsewhere; the `VECTORS` column of `rueca status` (`preset 5.5% (ETA 4 h 09
+min)`, `preset 5.5% interrupted`, `… failed`) and `vectors.embedding` of
+`rueca status --json` (the record, with `state` and `eta_s` as they read
+now and `coverage`); `retrieval.coverage` and `retrieval.eta_s` in
+`search_symbols` answers. `rueca serve`'s `/status` and metrics come with
+embedding in service mode.
+
+*Publication keeps the vectors that exist.* A segment published while some
+symbols are still being embedded carries `vectors.missing`. At query time:
+
+- A missing symbol is scored `b̂ · prior · route`, the rule a snapshot
+  without vectors gets, applied per symbol; symbols that cannot have a
+  vector (fields, constants, …) are fused as before.
+- `retrieval.coverage` = symbols with a vector ÷ symbols that can have one,
+  over the selected snapshots embedding is enabled for (those whose
+  vectors the answer uses, and those with a progress record that is not
+  `done`); omitted when complete, never rounded up to 1.
+- `retrieval.eta_s` is the longest ETA among them, read from the local
+  progress records.
+- A cold embed (the replaced snapshot had no vectors of the model, an
+  interrupted first embed included) still publishes a lexical segment
+  first; its answers are `{"mode": "lexical", "coverage": …, "eta_s": …}`.
 
 **Enabling it.** Semantic search is **off unless an argument or the
 environment enables it**:
