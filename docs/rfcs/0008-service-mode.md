@@ -5,7 +5,8 @@
 - **Updated:** 2026-12-26
 - **Amended:** 2026-12-26 — embeddings are CPU-first: `embed` jobs run on
   CPU indexers with a core reserve, without a time limit, resumably; a GPU
-  or an endpoint is optional; the query role never embeds in bulk (§4.2,
+  or an endpoint is optional; the query role never embeds in bulk; in
+  `all` the core reserve also covers the rest of indexing (§4.2,
   §4.3, §4.4, §5.7, §7.8, §7.11, §10; design in
   [RFC 0007](0007-semantic-search.md) §18)
 - **Depends on:** [RFC 0001](0001-architecture.md) (§8 storage, §13 security, §14 deployment modes),
@@ -1363,6 +1364,10 @@ RFC 0007 §5.6 publishes lexically first, then embeds. Here:
 - **Thread budget.** The child uses `usable − reserve` threads at a lower
   priority: reserve 1 for `indexer`, 2 for `all` (RFC 0007 §18.3). Keys:
   `threads`, `reserve_cores`, `nice`.
+- **The rest of indexing in `all`** (decided 2026-12-27). `[indexing]
+  threads = 0` (§4.4) means `usable − reserve` in `--role all`, so
+  extraction and the tantivy writer leave the same cores to the API. The
+  `indexer` role keeps "all cores".
 - **No time limit.** The child has no `RLIMIT_CPU` and no wall clock
   (§7.8). It is killed when no batch has been persisted for
   `stall_timeout = "30m"` *(default)*; the job then fails and backs off
@@ -1383,8 +1388,8 @@ RFC 0007 §5.6 publishes lexically first, then embeds. Here:
 - **Operators** read `/status` (per job and backlog ETA) and the
   `rueca_embed_*` metrics; agents read `retrieval.coverage` (RFC 0007
   §18.4).
-- **The `query` role** loads the query model on the CPU and never embeds
-  in bulk. Weights come from `RUECA_MODEL_DIR`, filled by `rueca models
+- **The `query` role** loads the query model on the CPU (a GPU only with
+  `RUECA_EMBED_QUERY_BACKEND=auto`) and never embeds in bulk. Weights come from `RUECA_MODEL_DIR`, filled by `rueca models
   pull` (an init step); a replica without them answers lexically with a
   warning. During a model switch it needs both models' weights.
 - **Model switch.** The organization's model is recorded in its

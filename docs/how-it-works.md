@@ -2297,7 +2297,8 @@ as before. Graph expansion, a centrality prior and the reranker (phase
 today's behaviour; the amendment changes these parts of it:
 
 - Bulk embedding leaves one or two cores free and runs at a lower
-  priority; queries are always embedded on the CPU.
+  priority; queries are embedded on the CPU unless
+  `RUECA_EMBED_QUERY_BACKEND=auto`.
 - A run writes a progress record with an ETA; `rueca status` and the
   answer's `retrieval.coverage` show partial coverage.
 - After a code or model change the first publication keeps the vectors

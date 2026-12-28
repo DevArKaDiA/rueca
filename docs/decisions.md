@@ -3,6 +3,7 @@
 <details>
 <summary>Contents</summary>
 
+- [2026-12-27 — Semantic search: the owner's answers to RFC 0007 §18.10; the Jina code embedders](#2026-12-27--semantic-search-the-owners-answers-to-rfc-0007-1810-the-jina-code-embedders)
 - [2026-12-26 — Semantic search: CPU first, a core reserve, resumable indexing with an ETA, a model registry (RFC 0007 §18)](#2026-12-26--semantic-search-cpu-first-a-core-reserve-resumable-indexing-with-an-eta-a-model-registry-rfc-0007-18)
 - [2026-11-25 — SQL: held-out parse errors 25.0%; back to `preview`](#2026-11-25--sql-held-out-parse-errors-250-back-to-preview)
 - [2026-11-25 — SQL: a held-out health corpus, chosen before measuring](#2026-11-25--sql-a-held-out-health-corpus-chosen-before-measuring)
@@ -74,6 +75,42 @@
 - [2026-10-20 — Open source, vendor-neutral](#2026-10-20--open-source-vendor-neutral)
 
 </details>
+
+## 2026-12-27 — Semantic search: the owner's answers to RFC 0007 §18.10; the Jina code embedders
+
+Design only. The owner answered seven of the eight open questions of the
+entry below; RFC 0007 §18 and RFC 0008 §7.11 now state them as decided.
+
+- **Query backend**: `RUECA_EMBED_QUERY_BACKEND`, default `cpu`; `auto`
+  opts in to Metal or CUDA for the query model.
+- **Provider presets** stay, opt-in behind `allow_remote`: the documented
+  exception where the query goes to the provider.
+- **Switch threshold** stays `1.0`; lowered only after the
+  partial-coverage measurement.
+- **Small encoders** (`coderank-137m`, `granite-small-47m`,
+  `minilm-l6-22m`) enter the catalogue as `measured`, never the default.
+- **Organizations flip together**; no mixed window.
+- **The core reserve covers the rest of indexing** (extraction, tantivy)
+  in `--role all`.
+- **Vulkan** is a source-build feature only, with no CI job for now.
+- **Still open**: priority on macOS (niceness or a QoS class), decided by
+  PR A's measurement.
+
+**The Jina code embedders**, researched the same day (RFC 0007 §18.5):
+
+- `jina-code-embeddings-0.5b` (494M) and `-1.5b` (1.54B) score above
+  Qwen3-Embedding-0.6B in Jina's own paper: MTEB Code average 78.72 and
+  78.94 against 74.69, SWE-Bench 83.00 and 86.33 against 76.12
+  ([arXiv 2508.21290](https://arxiv.org/html/2508.21290), Table 2).
+- Both are **CC-BY-NC-4.0** (their model cards), which RFC 0002 §2 avoids
+  entirely. They have official GGUF files and run on llama.cpp (Qwen2.5
+  decoders, last-token pooling, a prefix on queries and on documents).
+- `jina-embeddings-v2-base-code` (161M) is Apache-2.0, with no published
+  score on its card and community GGUF files only.
+- **Recorded:** the Apache-2.0 model is a candidate preset to measure. The
+  two non-commercial ones are measured as custom models and stay out of
+  the compiled-in catalogue until the owner decides whether RFC 0002 §2
+  admits flagged, opt-in entries (RFC 0007 §18.10, question 9).
 
 ## 2026-12-26 — Semantic search: CPU first, a core reserve, resumable indexing with an ETA, a model registry (RFC 0007 §18)
 
@@ -147,7 +184,8 @@ need a design:
 - *Vulkan in release binaries*: it links the system Vulkan loader, so the
   binary would not start without it. Source builds only, if at all.
 
-**Open** (RFC 0007 §18.10): queries on Metal as an opt-in; provider
+**Open** on that date (RFC 0007 §18.10; answered in the entry above):
+queries on Metal as an opt-in; provider
 presets, whose queries cannot stay local; the switch threshold and the
 scoring of symbols without a vector; small encoders in the catalogue; the
 organization flip; a reserve for the rest of indexing; Vulkan; priority on
