@@ -16,6 +16,16 @@
 //!   `s = b̂ · prior · route` (§10), and listed in `retrieval.lexical`.
 //!   `semantic` is `d̂ · prior · route` over the dense candidates only.
 //!   Ties break by (snapshot, node).
+//! - **Partial coverage** (§18.4): a snapshot published while some of its
+//!   symbols were still being embedded lists them
+//!   (`rueca_segment::Vectors::missing`). They are scored by the same
+//!   lexical rule, `s = b̂ · prior · route`; `retrieval.coverage` says which
+//!   share of the symbols has a vector, and `retrieval.eta_s` when the rest
+//!   arrives, from the store's progress records
+//!   (`rueca_segment::progress`).
+//! - **The query embedder** runs on the CPU with its own small thread
+//!   count (`rueca_embed::budget`, §18.3), whatever embedded the
+//!   documents: keys exclude the backend.
 //! - **Degradation** (§7.7): with no `mode`, hybrid when a selected snapshot
 //!   has vectors and the model loads, else lexical (with a warning when a
 //!   model failed); an explicit `hybrid` / `semantic` that cannot be served
@@ -27,6 +37,7 @@ use std::sync::Arc;
 
 use rueca_embed::{EmbedOptions, Embedder, RetrievalConfig};
 use rueca_model::NodeId;
+use rueca_segment::progress::{EmbedState, read_progress};
 use rueca_segment::vcache::{VectorCache, vector_root};
 use rueca_segment::vectors::truncate_normalize;
 use rueca_segment::{SymbolQuery, Vectors, VectorsMeta};
@@ -113,9 +124,18 @@ pub struct PresetQueryLoader {
 impl QueryEmbedderLoader for PresetQueryLoader {
     fn load(&self, meta: &VectorsMeta) -> anyhow::Result<Arc<dyn Embedder>> {
         let preset = rueca_embed::preset(&meta.preset)?;
+        // On the CPU with a few threads by default (RFC 0007 §18.3): a GPU
+        // busy with a bulk job never delays an answer.
+        let settings = rueca_embed::budget::Settings::load(&self.store).unwrap_or_else(|e| {
+            tracing::warn!("query embedder: {e}; using the default thread budget");
+            rueca_embed::budget::Settings::default()
+        });
+        let budget = settings.query(rueca_embed::budget::Cores::detect());
         let opts = EmbedOptions {
             max_tokens: meta.token_budget,
             text_builder_version: meta.text_builder_version,
+            threads: Some(budget.threads),
+            cpu: budget.cpu,
             ..EmbedOptions::default()
         };
         let cache = rueca_embed::ModelCache::for_store(&self.store);
@@ -145,6 +165,46 @@ pub(crate) struct Retrieval {
     /// Snapshots (repository ids) ranked without vectors in a fused answer.
     pub lexical: Vec<String>,
     pub warnings: Vec<String>,
+    /// Symbols with a vector ÷ symbols that can have one, over the
+    /// selected snapshots embedding is enabled for; `None` when complete
+    /// (or when none has it enabled).
+    pub coverage: Option<f64>,
+    /// Seconds until coverage is complete, from a local progress record.
+    pub eta_s: Option<u64>,
+}
+
+/// Symbols with a vector and symbols that can have one, summed over
+/// snapshots, and the longest ETA among them.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Coverage {
+    pub covered: u64,
+    pub units: u64,
+    pub eta_s: Option<u64>,
+}
+
+impl Coverage {
+    fn add(&mut self, covered: u64, units: u64) {
+        self.covered += covered.min(units);
+        self.units += units;
+    }
+
+    fn eta(&mut self, eta: Option<u64>) {
+        self.eta_s = self.eta_s.max(eta);
+    }
+
+    /// The share to report: `None` when every symbol has its vector (or
+    /// none can have one); never rounded up to 1.
+    pub(crate) fn ratio(&self) -> Option<f64> {
+        if self.units == 0 || self.covered >= self.units {
+            return None;
+        }
+        Some(crate::compact::sig3(self.covered as f64 / self.units as f64).min(0.999))
+    }
+
+    fn apply(&self, r: &mut Retrieval) {
+        r.coverage = self.ratio();
+        r.eta_s = self.eta_s.filter(|_| r.coverage.is_some());
+    }
 }
 
 impl Retrieval {
@@ -163,6 +223,12 @@ impl Retrieval {
         }
         if !self.lexical.is_empty() {
             m.insert("lexical".into(), json!(self.lexical));
+        }
+        if let Some(c) = self.coverage {
+            m.insert("coverage".into(), json!(c));
+        }
+        if let Some(eta) = self.eta_s {
+            m.insert("eta_s".into(), json!(eta));
         }
         if !self.warnings.is_empty() {
             m.insert("warnings".into(), json!(self.warnings));
@@ -184,7 +250,8 @@ pub(crate) struct Candidate {
     pub in_dense: bool,
     pub prior: f32,
     pub route: f32,
-    /// The snapshot has no vectors for the active model: scored lexically.
+    /// The snapshot has no vectors for the active model, or this symbol's
+    /// is still being embedded (partial coverage): scored lexically.
     pub lexical_only: bool,
 }
 
@@ -325,7 +392,10 @@ impl Engine {
                 !explicit,
                 "no vectors in the selected snapshots: index them with `rueca index --embed` (or use `mode: \"lexical\"`)"
             );
-            return Ok(Setup::Lexical(Retrieval::lexical(warnings)));
+            // A first embed may be running: say how far it is.
+            let mut r = Retrieval::lexical(warnings);
+            self.coverage(sel, &all.iter().map(|_| None).collect::<Vec<_>>()).apply(&mut r);
+            return Ok(Setup::Lexical(r));
         };
         let query = match self.query_embedder(&meta).and_then(|e| Ok(e.embed_query(text)?)) {
             Ok(q) => q,
@@ -341,8 +411,32 @@ impl Engine {
         let lexical: Vec<String> =
             sel.views.iter().zip(&vectors).filter(|(_, x)| x.is_none()).map(|(v, _)| v.repo().to_string()).collect();
         let model = Some(format!("{}:{}", meta.preset, short(&meta.model_key)));
-        let r = Retrieval { mode: "hybrid", model, alpha: None, lexical, warnings };
+        let mut r = Retrieval { mode: "hybrid", model, alpha: None, lexical, warnings, ..Retrieval::default() };
+        self.coverage(sel, &vectors).apply(&mut r);
         Ok(Setup::Dense(Box::new(Dense { vectors, queries, meta }), r))
+    }
+
+    /// Coverage over the selected snapshots embedding is enabled for
+    /// (RFC 0007 §18.4): those whose vectors the answer uses (`served`),
+    /// and those with a local progress record of a pass that is not done.
+    /// A snapshot with neither does not count: it is a plain lexical one.
+    fn coverage(&self, sel: &Selection, served: &[Option<&Vectors>]) -> Coverage {
+        let mut c = Coverage::default();
+        for (view, vectors) in sel.views.iter().zip(served) {
+            let record = read_progress(&self.store_dir, &view.entry.root).filter(|p| p.state != EmbedState::Done);
+            match (vectors, &record) {
+                (Some(v), _) => c.add(v.len() as u64, v.units() as u64),
+                // Vectors the pass has embedded are not in this answer
+                // yet, but they say how far the snapshot is.
+                (None, Some(p)) => c.add(p.units.cached + p.units.embedded, p.units.total),
+                (None, None) => {}
+            }
+            let partial = vectors.is_none_or(|v| !v.missing().is_empty());
+            if let Some(p) = record.filter(|_| partial) {
+                c.eta(p.eta_now());
+            }
+        }
+        c
     }
 
     /// The process's embedder for `meta`'s embed key, loaded once (a
@@ -378,7 +472,7 @@ impl Engine {
             in_dense: false,
             prior: priors[view].get(node as usize).copied().unwrap_or(1.0),
             route: ranked.boost[view],
-            lexical_only: dense.vectors[view].is_none(),
+            lexical_only: dense.vectors[view].is_none_or(|v| v.is_missing(node)),
         };
         let mut by_key: BTreeMap<(usize, NodeId), Candidate> = BTreeMap::new();
         if !semantic {
@@ -573,5 +667,29 @@ mod tests {
         let r = Retrieval { mode: "hybrid", model: Some("p:12345678".into()), alpha: Some(0.5), ..Default::default() };
         assert_eq!(r.to_json(), json!({"mode": "hybrid", "model": "p:12345678", "alpha": 0.5}));
         assert_eq!(Retrieval::lexical(vec![]).to_json(), json!({"mode": "lexical"}));
+    }
+
+    #[test]
+    fn coverage_is_omitted_when_complete_and_never_rounds_to_one() {
+        let mut r = Retrieval::lexical(vec![]);
+        // Nothing embeddable, or everything embedded: no field.
+        Coverage::default().apply(&mut r);
+        assert_eq!(r.to_json(), json!({"mode": "lexical"}));
+        Coverage { covered: 10, units: 10, eta_s: Some(5) }.apply(&mut r);
+        assert_eq!(r.to_json(), json!({"mode": "lexical"}));
+        // A first embed in progress.
+        Coverage { covered: 5120, units: 93210, eta_s: Some(14950) }.apply(&mut r);
+        assert_eq!(r.to_json(), json!({"mode": "lexical", "coverage": 0.0549, "eta_s": 14950}));
+        // One symbol of 100,000 missing is not "1".
+        Coverage { covered: 99_999, units: 100_000, eta_s: None }.apply(&mut r);
+        assert_eq!(r.to_json(), json!({"mode": "lexical", "coverage": 0.999}));
+        // Sums over snapshots; the longest ETA wins.
+        let mut c = Coverage::default();
+        c.add(90, 100);
+        c.add(0, 100);
+        c.eta(Some(30));
+        c.eta(None);
+        c.eta(Some(700));
+        assert_eq!((c.ratio(), c.eta_s), (Some(0.45), Some(700)));
     }
 }
