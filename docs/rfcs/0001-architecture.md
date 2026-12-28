@@ -2,11 +2,12 @@
 
 - **Status:** Draft
 - **Created:** 2026-10-22
-- **Updated:** 2026-11-17
+- **Updated:** 2026-12-26
 - **Supersedes:** —
 - **Amended by:** [RFC 0002](0002-building-blocks.md) (2026-10-22): segment bundle format, blob-visibility
   deltas, precision layer, MCP 2026-07-28 auth, git transport, untrusted input;
-  [decisions log](../decisions.md) (2026-11-17): own MCP layer instead of `rmcp` (§11, §13)
+  [decisions log](../decisions.md) (2026-11-17): own MCP layer instead of `rmcp` (§11, §13);
+  [RFC 0007](0007-semantic-search.md) (2026-12-26): §19 open question 3 answered, CPU first
 
 ## 1. Summary
 
@@ -704,6 +705,10 @@ trait Catalog: Send + Sync { /* repos, refs, snapshots, segments, grants, jobs *
    PR views equal to a full re-index? Needs a differential test.
 3. Embeddings: ship a small local model, or make semantic search opt-in with an
    external endpoint? Default must work offline.
+   *Answered by [RFC 0007](0007-semantic-search.md) (§3–§4; §18, amended
+   2026-12-26): opt-in, with a local model that runs offline on a CPU. A
+   GPU or an endpoint is optional and only speeds up indexing; the model
+   comes from a registry the deployer chooses from.*
 4. openCypher subset: which constructs are worth supporting beyond MATCH /
    WHERE / RETURN / aggregation / variable-length paths?
 5. Host permission sync for GitLab and Bitbucket: polling cost at org scale.

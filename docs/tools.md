@@ -453,6 +453,11 @@ weight (hybrid only); `lexical` the repositories ranked without vectors;
 unreadable vectors). Empty fields are omitted: a lexical call has
 `{"mode": "lexical"}`. The text rendering does not change.
 
+Planned, not built ([RFC 0007](rfcs/0007-semantic-search.md) §18.4):
+`coverage`, the share of the selected symbols that have a vector (omitted
+at 1), and locally `eta_s`, the seconds until an embedding in progress
+completes.
+
 Results, grouped by snapshot and file in rank order (a group sits where its
 best result ranks):
 

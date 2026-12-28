@@ -2,7 +2,9 @@
 
 - **Status:** Draft; the local-mode part (§9) is implemented
 - **Created:** 2026-10-25
-- **Updated:** 2026-11-24
+- **Updated:** 2026-12-26
+- **Amended by:** [RFC 0007](0007-semantic-search.md) (2026-11-24, 2026-12-26): the `retrieval` field of
+  `search_symbols` answers, with `coverage` (§4)
 - **Depends on:** [RFC 0001](0001-architecture.md) (§6.1 identifiers, §8.3 catalog, §11 query engine,
   §13 permissions), [RFC 0004](0004-quality-and-benchmark.md) (efficiency metric)
 - **Amends:** `docs/tools.md` (response envelope, identifiers, `ref`, defaults),
@@ -111,6 +113,23 @@ Every tool response is:
 - Items refer to a snapshot by `s` (an index into `snapshots`, valid within
   the response). The id of each item stays fully pinned, so an id copied
   out of a response is valid on its own.
+
+> [!NOTE]
+> *Amended by [RFC 0007](0007-semantic-search.md) (§8.2, implemented;
+> §18.4, 2026-12-26, design): `search_symbols` answers carry `retrieval`
+> between `next_cursor` and `budget`. It names the ranking the call got
+> and, when vectors are partial, how much of the selection they cover.*
+
+```json
+"retrieval": {"mode": "hybrid", "model": "qwen3-0.6b-q8:3f9a1c2b",
+              "alpha": 0.5, "coverage": 0.962, "eta_s": 540}
+```
+
+- Every field but `mode` is omitted when empty, so a lexical answer costs
+  `{"mode": "lexical"}`. `coverage` is omitted at 1 and `eta_s` outside
+  local mode: a fully embedded store pays no extra tokens.
+- `coverage` is computed over the snapshots the caller may read, like
+  everything else in the envelope.
 
 ## 5. Repositories and refs in requests
 

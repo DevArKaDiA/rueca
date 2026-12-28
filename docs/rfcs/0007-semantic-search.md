@@ -5,14 +5,20 @@
   Phase 1: hybrid search (`rueca index --embed` / `RUECA_EMBED`, the store
   vector cache, `vectors.*` components, `search_symbols` `mode` and
   `retrieval`, the bench's hybrid arm). The owner's decisions of
-  2026-11-24 (§0) set the defaults; phases 2–3 are follow-ups (§12)
+  2026-11-24 (§0) set the defaults; phases 2–3 are follow-ups (§12).
+  The CPU-first amendment (§0.1, §18) is design only
 - **Created:** 2026-11-16
-- **Updated:** 2026-11-24
+- **Updated:** 2026-12-26
+- **Amended:** 2026-12-26 — CPU first and GPU optional, a core reserve for
+  the query path, resumable indexing with an ETA and visible coverage, a
+  model registry chosen by environment (§0.1, §18); 2026-12-27 — the
+  owner's answers to §18.10, and the Jina code embedders (§18.5)
 - **Depends on:** [RFC 0001](0001-architecture.md) (§8 storage, §11 query engine), [RFC 0004](0004-quality-and-benchmark.md) (metrics,
   calibration split), [RFC 0005](0005-agent-responses.md) (envelope), [RFC 0006](0006-org-graph.md) (org index, routing)
 - **Amends:** [RFC 0001](0001-architecture.md) §8.1 item 5, §11.3, §19 open question 3; [RFC 0002](0002-building-blocks.md) §2
   (excluded models), §6.2 (rows "Vectors", "Offline embeddings", "Quality
-  embeddings"); [RFC 0004](0004-quality-and-benchmark.md) §6, §11, §13 open questions 1–2; [RFC 0006](0006-org-graph.md) §6, §9.2
+  embeddings"); [RFC 0004](0004-quality-and-benchmark.md) §5, §6, §11, §13 open questions 1–2; [RFC 0005](0005-agent-responses.md) §4;
+  [RFC 0006](0006-org-graph.md) §6, §9.2; [RFC 0008](0008-service-mode.md) §4.2–§4.4, §5.7, §7.8, §7.11, §10
 - **Revised:** 2026-11-17 (the owner's answers, §15; organization-suite
   evidence, §2)
 - **Research date:** 2026-11-16. Model cards, licenses, file sizes, crate
@@ -55,6 +61,26 @@ lexical 75.4 / 53.3, hybrid 73.7 / 56.1. Semantic search helps
 natural-language questions, not keyword ones. Cost: indexing Rueca itself
 (9,319 symbols) took 400 s on an M1 Pro (Metal), about 23 symbols/s; a CLI
 query about 0.25 s including the model load.
+
+## 0.1 The owner's decisions (2026-12-26)
+
+Recorded in `docs/decisions.md` (2026-12-26); designed in §18, which
+overrides the sections below where they differ (§18.7). Rueca is judged
+as an open-source project: no single deployment sets these defaults.
+
+1. **CPU first; GPU fully supported, never required.** A CPU is assumed
+   to be slower, and that is accepted. One query is embedded on the CPU
+   unless the deployer opts out (§18.2); a GPU or an endpoint otherwise
+   only speeds up bulk indexing.
+2. **Use the cores there are, keep one or two free** for the API and the
+   query path. Embedding must not starve answers.
+3. **No time limit on indexing.** It must be resumable and report its
+   progress with an ETA from its rate. Partial vector coverage is visible
+   to operators and to agents.
+4. **Quality is the deployer's choice.** A set of embedder and reranker
+   presets, switched by environment variables. A model change never mixes
+   vector spaces, re-embeds resumably, and the previous vectors keep
+   serving meanwhile.
 
 ## 1. Summary
 
@@ -132,6 +158,11 @@ finds what an agent names, not what it describes.
 ## 3. Models
 
 ### 3.1 Presets
+
+> [!NOTE]
+> *Amended 2026-12-26 (§18.5): every preset loads on a CPU. "GPU" in the
+> Status column is advice about indexing time, not a requirement, and the
+> catalogue gains the encoder and reranker presets of the branches.*
 
 | Preset | Model and file | Params | Dims (MRL) | Context | License | On disk | Code quality (nDCG@10 unless noted) | Status |
 |---|---|---:|---:|---:|---|---|---|---|
@@ -246,6 +277,12 @@ meet the CoIR sanity row of §11.2.
 
 ### 3.5 Remote presets
 
+> [!NOTE]
+> *Amended 2026-12-26 (§18.6): `remote:openai-compatible/<url>` becomes an
+> accelerator endpoint for a catalogue model (`RUECA_EMBED_ENDPOINT`):
+> bulk texts go to it, queries stay on the local CPU. Provider presets
+> remain the opt-in exception. `allow_remote` is unchanged.*
+
 Opt-in, mainly for service mode. The embed key (§5.4) uses provider,
 model, version string and dimensions instead of a file hash, and Rueca
 records the date of first use (a provider may change weights behind a
@@ -310,6 +347,11 @@ to the reference model); `fastembed` replaces llama.cpp if the C++ build
 breaks cargo-dist or the size budget.
 
 ### 4.3 Build and distribution costs
+
+> [!NOTE]
+> *Amended 2026-12-26 (§18.2): the CPU backend is the reference in every
+> release binary and image; Metal and CUDA speed up bulk indexing only;
+> Vulkan is evaluated as a source-build feature.*
 
 - **Toolchain.** `llama-cpp-sys-2` vendors llama.cpp and needs CMake and a
   C/C++ compiler, on CI and for `cargo install` with default features.
@@ -481,6 +523,12 @@ branch, ref, worktree and repository; the segment maps node → row → key.
 
 ### 5.5 The store vector cache
 
+> [!NOTE]
+> *Amended 2026-12-26 (§18.1, §18.4): as implemented, the cache is 256
+> append-only shard pairs per embed key written under a file lock, not
+> pack files with an index. Resumability and model switching build on
+> that layout.*
+
 `<store>/vectors/<embed key>/`, content-addressed like `facts/` and
 `packs/`: append-only pack files and an index (key → file, offset) as in
 `packs/*.rcpack` + `packs/index.rcpi`; one writer per store, temporary
@@ -497,6 +545,12 @@ share packs and facts; vectors join what is shared. `RUECA_VECTOR_DIR`
 moves the cache (the bench shares it across its per-instance stores).
 
 ### 5.6 Indexing flow and cost
+
+> [!NOTE]
+> *Amended 2026-12-26 (§18.4, §18.5): the first publication carries the
+> vectors that already exist (the same model's, or the previous model's)
+> instead of none; the run writes a progress record with an ETA. The table
+> below stays as estimates; measured CPU rates are in §18.5.*
 
 1. `rueca index` publishes the lexical segment as today; queries are
    lexical meanwhile.
@@ -703,6 +757,12 @@ query-independent centrality prior as a localization gain; the evidence of
 
 ### 7.5 Stage 2: reranker (decided)
 
+> [!NOTE]
+> *Amended 2026-12-26 (§18.5, §18.7): the reranker is off by default in
+> every mode, service mode included, and chosen by `RUECA_RERANK` and
+> `RUECA_RERANK_PRESET`. The gate below decides what the project
+> recommends, not what a deployer may enable.*
+
 **Owner's decision** (2026-11-17): a cross-encoder over the top ~50, with
 the embedder's preset logic, **off by default in local mode**; phase 2
 measures Qwen3-Reranker-4B and mxbai-rerank-large-v2 first, then the
@@ -785,6 +845,11 @@ model, quantization, dimensions and instruction only.
 
 ### 7.7 Degradation
 
+> [!NOTE]
+> *Amended 2026-12-26 (§18.4): a partly covered snapshot is searched in
+> hybrid mode over the vectors it has; a unit without one is scored
+> lexically, and `retrieval.coverage` says how much is covered.*
+
 A snapshot without vectors for the active model key is searched lexically;
 a model that fails to load makes the query lexical, with the reason in the
 envelope; an explicit `mode: "semantic"` that cannot be served is an
@@ -805,6 +870,10 @@ binaries reject `mode`; the bench drops it for them.
 
 ### 8.2 Envelope
 
+> [!NOTE]
+> *Amended 2026-12-26 (§18.4): `retrieval` gains `coverage` (omitted at 1)
+> and, locally, `eta_s`. Not implemented yet.*
+
 `search_symbols` responses gain one field (RFC 0005 §4):
 
 ```json
@@ -823,6 +892,12 @@ ids (not snapshot indexes), `warnings` why a call fell back to lexical,
 "lexical"}` and is otherwise unchanged.
 
 ### 8.3 Commands and configuration
+
+> [!NOTE]
+> *Amended 2026-12-26 (§18.3, §18.5, §18.7): the thread budget and the
+> registry add environment variables. Service mode has no GPU default
+> (the last item below is superseded): its default embedder is the local
+> one, on a CPU, and a larger preset is the deployer's choice.*
 
 - `rueca index [--embed[=PRESET] | --no-embed]`; `rueca index --org`
   embeds every member with the organization's preset.
@@ -865,6 +940,13 @@ ids (not snapshot indexes), `warnings` why a call fell back to lexical,
   CodeEditSearch (76.49 vs 64.42, §3.4).
 
 ### 8.4 Process model and latency
+
+> [!NOTE]
+> *Amended 2026-12-26 (§18.2, §18.3): the query model runs on the CPU by
+> default (`RUECA_EMBED_QUERY_BACKEND=auto` opts in to a GPU), with its
+> own thread count, in a process that never embeds in bulk. Today it uses
+> the GPU when the build has one
+> (`crates/rueca-query/src/hybrid.rs:119`).*
 
 The MCP server loads the model on first use and keeps it; `rueca query`
 loads it per process, a cost not yet measured *(unverified)* that phase 1
@@ -1028,6 +1110,13 @@ below the better of BM25 and the vector arm.
 
 ## 12. Phasing
 
+> [!NOTE]
+> *Amended 2026-12-26: §18.9 orders the next work as four pull requests
+> (A budget, progress and coverage; B registry; C rerankers and endpoints;
+> D service mode). Phase 2's reranker lands in C; phase 3's "service-mode
+> GPU defaults" is replaced by D. Graph expansion, the centrality prior and
+> organization scope keep their rows below.*
+
 | Phase | Delivers | Acceptance | Status (2026-11-24) |
 |---|---|---|---|
 | 0. Measurement | Calibration split grown (§7.6); runtime bake-off (§4.2); minimal `rueca-embed` and `rueca embed`; `vector` arm; CoIR cheap runner; sweeps of model (§3.4), quantization (§3.3), dimensions (§6.3), token budget (§5.2) and instruction (§5.3) | Each choice made by its rule and recorded in `docs/decisions.md` with the sweep; vector-arm rows on S1 (`kw`, `raw`) and the Lite diagnostic; CoIR sanity row met; binary size within budget | **Implemented**: runtime, `rueca models`, `rueca embed`, vector arm, split of 118, `compare`; defaults decided by the owner (§0). The CoIR runner and the Lite diagnostic stay on `feat/semantic-search-next` |
@@ -1073,6 +1162,21 @@ Follow-ups, not phases:
 - **RFC 0006 §6** — "rank fusion where scores come from different engines"
   becomes convex fusion of normalized scores (§7.2). **§9.2** — routing
   gains an embedding-centroid signal (§10).
+
+**Amendments of 2026-12-26 (§18):**
+
+- **RFC 0001 §19 open question 3** — the answer is completed: the local
+  model runs on a CPU by default, and the deployer picks it from a
+  registry (§18.2, §18.5).
+- **RFC 0004 §5, §6** — embedding throughput, ETA accuracy and per-preset
+  quality are reported, never gated; one new floor, latency while a bulk
+  job runs (§18.8).
+- **RFC 0005 §4** — the envelope's `retrieval` field is listed there, with
+  `coverage` and `eta_s` (§18.4).
+- **RFC 0008 §4.2, §4.3, §4.4, §5.7, §7.8, §7.11, §10** — `embed` jobs run on a
+  CPU with a core reserve by default; GPUs and endpoints are optional; the
+  query role never embeds in bulk; jobs have no time limit, only a stall
+  timeout (§18.3, §18.4, §18.9 D).
 
 ## 14. Alternatives considered
 
@@ -1166,6 +1270,10 @@ opt-in and its precedence) are the owner's, in §0.
    file forbid `remote:` presets?~~ Decided (§3.5, §8.3): the 4B (or phase
    0's above-budget pick) and the reranker only past its gate;
    `[retrieval] allow_remote = false` by default in `rueca-org.toml`.
+   *Amended 2026-12-26 (§18.7): no GPU default; the model is the
+   deployer's choice. `allow_remote` stands.*
+
+The amendment of 2026-12-26 has its own open questions (§18.10).
 
 ## 16. Dogfood notes: where Rueca failed while writing this RFC
 
@@ -1305,3 +1413,516 @@ All consulted on 2026-11-16, except the revision's, consulted on
   - https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases
   - https://gitlab.com/x86-psABIs/x86-64-ABI
   - https://en.wikipedia.org/wiki/Advanced_Vector_Extensions
+
+## 18. CPU-first runtime and model registry (amendment, 2026-12-26)
+
+The owner's four decisions are in §0.1. This section is the design that
+implements them; nothing here is built yet. Code references are to `main`
+at `c4fa4ae`. "On a branch" means implemented on `feat/semantic-search-next`
+or `feat/semantic-static`, not merged; those branches forked before phase 1
+was squashed into `main`, so their pieces are ported, not merged.
+
+### 18.1 What exists today
+
+| Requirement | On `main` | Gap |
+|---|---|---|
+| CPU works, GPU optional | The CPU backend is in every build; Metal is automatic on Apple; CUDA is a feature (`crates/rueca-embed/Cargo.toml`, `[features]`). `--cpu` forces the CPU | Queries use the GPU when the build has one (`hybrid.rs:119`, `llama.rs:80`); §3.1 and §8.3 label the larger presets "GPU" |
+| Leave cores for the API | Threads default to every performance core on Apple, every physical core elsewhere (`llama.rs:236`) | No reserve, no container quota, no priority; `--threads` exists only on `rueca embed` (`crates/rueca-cli/src/embed.rs:55`) |
+| Resumable | Each batch of 256 texts is appended to the store vector cache with fsync (`crates/rueca-index/src/vectors/mod.rs:39`, `crates/rueca-segment/src/vcache.rs:242`); a re-run embeds only the misses | Resuming is a full re-run of `rueca index`; no record says a run stopped half-way |
+| Progress and ETA | One `info` log line per batch with a mean tokens/s that includes the model load (`vectors/mod.rs:247`, `:271`) | No ETA, nothing in `rueca status` while a run is in progress |
+| Coverage visible | `retrieval.lexical` names repositories ranked without vectors (`crates/rueca-query/src/hybrid.rs:140`) | A snapshot has all its vectors or none (`vectors/mod.rs:288`); no number, nothing for a run in progress |
+| Deployer-chosen models | Six Qwen3-Embedding presets (`crates/rueca-embed/src/presets.rs`); `RUECA_EMBED`, `RUECA_EMBED_PRESET`, `RUECA_MODEL_DIR`, `RUECA_VECTOR_DIR` | No reranker, no custom model, no endpoint on `main` |
+| Switching without mixing | Keys include the weights' sha256 (§5.4): two models never share a cache directory or a segment | Any miss publishes a lexical segment first (`crates/rueca-index/src/lib.rs:547`), so a preset change serves lexical answers until the whole re-embed ends |
+
+As implemented, the cache of §5.5 is 256 append-only shard pairs per embed
+key, written under a file lock, rows before keys (`vcache.rs:18-35`), not
+the pack files and index §5.5 describes. The rest of this section builds on
+the implemented layout.
+
+### 18.2 Backends
+
+- **CPU is the reference backend.** Every release binary and the default
+  container image embed and answer on a CPU with nothing else installed.
+  Every preset loads on a CPU; "GPU" in §3.1 is advice about speed, never a
+  requirement.
+- **Bulk indexing may use an accelerator**: `RUECA_EMBED_BACKEND` =
+  `auto` (default: the GPU backend of the build if it initializes, else
+  CPU), `cpu`, `metal`, `cuda`, `vulkan`. Asking for a backend the build
+  lacks is an error naming the Cargo feature.
+- **Query-time embedding runs on the CPU by default**, in every build:
+  one query is one short forward pass (§8.4). A GPU busy with a bulk job
+  never delays an answer, and a replica needs no GPU.
+- **`RUECA_EMBED_QUERY_BACKEND`** = `cpu` (default) or `auto` (decided
+  2026-12-27). `auto` lets the query model use Metal or CUDA when the
+  build has it: a 1,100-token issue is about 0.8–0.9 s on a CPU against
+  0.25–0.5 s on Metal *(estimates, §8.4)*.
+- Keys exclude the backend (§5.4, §9), so vectors embedded on a GPU are
+  searched with a CPU query vector. §9's cross-backend overlap test
+  (top-10 overlap ≥ 0.9) is the guard and becomes a CI test per backend
+  that ships.
+
+| Backend | How it is built | Shipped in | Notes |
+|---|---|---|---|
+| CPU | `embeddings` (default) | all four release targets (`dist-workspace.toml:13`), the container image | x86_64 at `x86-64-v3` (§4.3) |
+| Metal | automatic on Apple silicon (`llama-cpp-2`) | the `aarch64-apple-darwin` binary | bulk; queries only with `RUECA_EMBED_QUERY_BACKEND=auto` |
+| CUDA | `cuda` feature | source builds; the CUDA image of RFC 0008 §4.3 (not built today) | as Metal |
+| Vulkan | new `vulkan` feature → `llama-cpp-2/vulkan` | source builds only | see below |
+| Endpoint | none (HTTP) | every build | §18.6; bulk only |
+
+**Vulkan, evaluated.** `llama-cpp-2` 0.1.161 has a `vulkan` feature that
+sets `GGML_VULKAN=ON` and links the system `vulkan` library
+(`llama-cpp-sys-2` `build.rs`). It needs the Vulkan SDK at build time and
+the Vulkan loader at run time.
+
+- A release binary linked against it would not start on a machine without
+  the loader, which breaks the one-static-binary promise of §4.3. It stays
+  a source-build feature (`cargo install rueca --features vulkan`).
+- Its vectors are *(unverified)* against the reference. **Decided
+  2026-12-27:** build-from-source only and no CI job for now; whoever
+  enables it runs §9's overlap test on their GPU.
+- ROCm and OpenCL features exist upstream too; neither is proposed.
+
+### 18.3 Thread budget
+
+**Cores counted.** `usable` is the smaller of:
+
+- performance cores on Apple silicon (`hw.perflevel0.physicalcpu`), physical
+  cores elsewhere (today's rule, `llama.rs:236`);
+- `std::thread::available_parallelism()`, which follows the CPU affinity
+  mask and the cgroup CPU quota on Linux, so a container limited to 4 CPUs
+  on a 64-core host counts 4.
+
+Efficiency cores are left out because they slow a run down: 10 threads
+gave 1,254 tokens/s and 14 threads 500 on an M4 Pro (`llama.rs:233-235`).
+Intel hybrid CPUs are not told apart on Linux *(unverified whether their
+efficiency cores hurt the same way)*; `RUECA_EMBED_THREADS` is the override.
+
+**Bulk threads** = `max(1, usable − reserve)`.
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `RUECA_EMBED_THREADS` | Threads of bulk embedding. Set: used as given (a warning above `usable`); the reserve is not subtracted | unset: the formula |
+| `RUECA_EMBED_RESERVE_CORES` | Cores bulk embedding leaves free | by context, below |
+| `RUECA_EMBED_QUERY_THREADS` | Threads of the query-time embedder | `min(4, usable)` *(default, tuned in PR A)* |
+| `RUECA_EMBED_QUERY_BACKEND` | Backend of the query-time embedder: `cpu` or `auto` (§18.2) | `cpu` |
+| `RUECA_EMBED_NICE` | Niceness added to the bulk embedding process; `0` disables | `10` |
+
+| Context | Reserve | Why |
+|---|---:|---|
+| `rueca index --embed` in a terminal | 1 | the machine and a running `rueca mcp` stay responsive |
+| Embedding started by `rueca mcp` (auto-index, on a branch) | 2 | the same user is asking questions |
+| `rueca serve --role indexer` | 1 | health, metrics, webhooks, lease renewals |
+| `rueca serve --role all` | 2 | the API answers from the same machine |
+| `rueca serve --role query` | — | never embeds in bulk |
+| `rueca embed` (batch tool, bench) | 0 | a measurement tool; `--threads` as today |
+
+`[indexing.embed]` in `rueca-service.toml` and `[retrieval]` in
+`rueca.toml` take the same keys (`threads`, `reserve_cores`,
+`query_threads`, `query_backend`, `nice`); precedence is §8.3's.
+
+**Isolation of the query path.** Three mechanisms, all needed:
+
+1. **Another process.** Bulk embedding never runs in the process that
+   answers queries: `rueca index` is its own process, `rueca mcp` and
+   `rueca serve` start a child (RFC 0008 §7.8). One embedder serializes its
+   calls behind a mutex (`llama.rs:64`, `:193`), so in one process a query
+   would wait for a batch of 256 texts.
+2. **Lower priority.** The bulk process calls `setpriority` with
+   `RUECA_EMBED_NICE` before loading the model; its threads inherit it. A
+   query thread that needs a core gets it from the scheduler even when the
+   reserve is exhausted.
+3. **A CPU query embedder** (unless `RUECA_EMBED_QUERY_BACKEND=auto`)
+   with its own small thread count, loaded once per serving process
+   (§8.4), at normal priority.
+
+- The weights are memory-mapped, so two CPU processes on one GGUF file
+  share its pages *(unverified for `llama-cpp-2`'s default load mode)*.
+- On macOS only niceness is used, not a background QoS class, which would
+  move the threads to the efficiency cores *(unverified; PR A measures
+  it)*.
+- **The rest of indexing** (decided 2026-12-27). In `--role all` the
+  same reserve applies to extraction, resolution and the tantivy writer:
+  `[indexing] threads = 0` means `usable − reserve` there, not every core
+  (RFC 0008 §4.4). Other contexts keep today's rule.
+
+### 18.4 Resumable indexing, progress and ETA
+
+**No time limit.** A cold CPU embed is a background job that takes as long
+as it takes. Nothing kills it for being slow; only a stall does (RFC 0008
+§7.11).
+
+**What is durable.** One batch of 256 texts, as today. It is fixed, not
+time-based, because batch composition is part of §9's determinism.
+
+- A crash, `SIGKILL` or power loss costs at most the batch in flight. A
+  torn shard tail is truncated by the next writer (`vcache.rs:31-35`).
+- **Idempotent.** A vector's key is BLAKE3(embed key ‖ text). A second run,
+  or two indexers on one job, write the same keys; `append` skips a key the
+  shard already holds.
+- `SIGINT` and `SIGTERM` finish the batch in flight, mark the progress
+  record `interrupted` and exit non-zero.
+- **Resume** is running the same command (or the job being leased again).
+  It repeats the lexical index, which the facts cache makes cheap, then
+  embeds only the misses.
+
+**Publication.** The lexical-first rule of §5.6 generalizes to "publish
+the best vectors that exist, then the target's":
+
+1. **Cold** (no vectors for this snapshot's predecessor): lexical first,
+   as today.
+2. **Same model, code changed**: the first publication carries the cached
+   vectors of the unchanged symbols instead of none. Queries stay hybrid;
+   the new symbols rank by the lexical-only rule until the final
+   publication.
+3. **Model changed**: §18.5.
+
+A segment still holds vectors of exactly one model key. A unit without a
+vector in a partly covered snapshot is scored `s = b̂ · prior · route`, the
+rule a member without vectors already gets (`hybrid.rs:248`, §10).
+
+**Progress record.** One JSON file per catalog entry being embedded,
+`<store>/progress/embed-<entry>.json`, replaced atomically (temporary
+file, rename) after every batch:
+
+```json
+{"format": 1, "state": "running", "preset": "qwen3-0.6b-q8",
+ "model_key": "3f9a1c2b…", "backend": "cpu", "threads": 9,
+ "units": {"total": 93210, "cached": 1024, "embedded": 4096},
+ "tokens": {"done": 812330, "remaining_est": 17650000},
+ "rate": {"tokens_per_s": 1180.4, "window_s": 300},
+ "eta_s": 14950, "started_at": 1798243200, "updated_at": 1798243890,
+ "pid": 48211}
+```
+
+`state` is `running`, `interrupted`, `failed` (with `error`) or `done`. A
+`running` record whose process is gone and whose `updated_at` is older
+than 10 minutes *(default)* reads as `interrupted`.
+
+**Rate and ETA.**
+
+- **Counted:** symbols (total, cached, embedded) and tokens. Tokens are the
+  unit of work: a 500-token body costs about 25× a 20-token signature.
+- **Rate** `r`: an exponentially weighted mean of tokens/s per batch,
+  weight `1 − exp(−Δt / τ)` with τ = 5 min *(default)*. It excludes the
+  model load and the cache lookup, unlike today's log line.
+- **Remaining tokens** are estimated, not counted: characters left ÷ the
+  characters-per-token ratio seen so far (3.5 before the first batch,
+  §8.4), each text capped at the token budget. Batches are in key order,
+  which is hash order, so the batches done are a uniform sample of the
+  whole and the ratio is unbiased.
+- **ETA** = remaining tokens ÷ `r`. It is `null` until 3 batches or 60 s
+  have passed.
+
+**What the ETA does not promise** *(it is an estimate)*:
+
+- It assumes the current rate holds. Thermal throttling, other jobs and a
+  bulk process yielding to queries all move it; it is always shown with
+  the rate and its age.
+- It covers the current snapshot's vectors pass only, not queued refs or
+  repositories. A backlog ETA is a separate, rougher number (pending units
+  × mean tokens per unit ÷ rate).
+- The bench reports its error (§18.8); no accuracy is guaranteed.
+
+**Where it shows.**
+
+| Surface | What |
+|---|---|
+| `rueca index --embed` on a terminal | one line, rewritten in place: `vectors: 5,120 / 93,210 symbols (5.5%) · 1,180 tok/s · 9 threads cpu · ETA 4 h 09 min` |
+| Not a terminal | the `info` line per batch gains `coverage`, `tokens_per_sec` (the windowed rate) and `eta_s` |
+| `rueca status` | `VECTORS` shows `preset 5.5% (ETA 4 h 09 min)` or `preset 5.5% interrupted`; `--json` adds the record as `vectors.embedding` |
+| `rueca serve` `/status` | per `embed` job: units, rate, ETA, owner; the backlog ETA |
+| `/metrics` | `rueca_embed_units_total{result}` (`embedded`, `cached`), `rueca_embed_tokens_total`, `rueca_embed_tokens_per_second`, `rueca_embed_eta_seconds`, `rueca_embed_backlog_units`, `rueca_embed_threads`, `rueca_vector_coverage_ratio` |
+| Agents | `retrieval.coverage`, below |
+
+**The agent-facing field.** `retrieval` (§8.2) gains two optional fields:
+
+```json
+"retrieval": {"mode": "hybrid", "model": "qwen3-0.6b-q8:3f9a1c2b",
+              "alpha": 0.5, "coverage": 0.962, "eta_s": 540}
+```
+
+- `coverage`: over the selected snapshots, units that have a vector under
+  the model in `model` (the target model when the answer is lexical) ÷
+  units that can have one (§5.1), 3 significant digits. Omitted when it is 1, and when no selected snapshot has embedding
+  enabled (a plain lexical store answers `{"mode": "lexical"}` as today).
+- `eta_s`: seconds until coverage is complete, when a local progress
+  record says so. Omitted in service mode, where the replica reads
+  published snapshots only; operators read `/status`.
+- A lexical answer given while the first embed runs is
+  `{"mode": "lexical", "coverage": 0.055, "eta_s": 14950}`: the agent
+  learns that semantic ranking is on its way.
+
+**In service mode** the same rules run inside leased `embed` jobs: no
+wall-clock limit, a stall timeout, checkpoints in the bucket and the
+progress record in the job object (RFC 0008 §7.11).
+
+**When the default mode is hybrid.** Unchanged in form: hybrid when a
+selected snapshot has published vectors and the query model loads, else
+lexical (§7.7). What changes is when vectors are published (the rules
+above and §18.5). An explicit `mode: "semantic"` over partial coverage is
+served over the vectors that exist, with `coverage` saying how many.
+
+### 18.5 Model registry
+
+**The project does not pick the deployer's quality.** It ships a
+catalogue, measures what it ships, gates only its own default (§11.2),
+and lets any entry or any compatible file be chosen by environment.
+
+**Catalogue.** Embedders and rerankers in one manifest, each with a role.
+CPU tokens/s are the branch measurements on an M4 Pro (`--bench`,
+~210-token inputs, CPU rows varying 10–30% between passes); the hours are
+20M tokens ÷ that rate *(estimate)*, §5.6's cold cost of 100k symbols.
+
+| Preset | Role | State | CPU tokens/s | 20M tokens on that CPU *(estimate)* |
+|---|---|---|---:|---:|
+| `qwen3-0.6b-q8` | embedder | `main`, **default** | 1,385 | 4.0 h |
+| `qwen3-0.6b-f16` | embedder | `main` | — | — |
+| `qwen3-4b-q4` / `-q8`, `qwen3-8b-q4` / `-q8` | embedder | `main` | not measured | days *(estimate, §5.6)*; an accelerator is advised |
+| `qwen3-0.6b-q4` | embedder | on a branch, conversion not published | — | — |
+| `coderank-137m`, `coderank-137m-q8` | embedder | on a branch, conversion not published; enters as `measured` | 5,961 | 56 min |
+| `gte-modernbert-149m` | embedder | on a branch, conversion not published | 5,501 | 61 min |
+| `granite-small-47m` | embedder | on `feat/semantic-static`; enters as `measured` | 15,952 | 21 min |
+| `minilm-l6-22m` | embedder | on `feat/semantic-static`; enters as `measured` | 39,869 | 8 min |
+| `bge-small-33m`, `arctic-xs-22m` | embedder | on `feat/semantic-static`; not ported for now | 21,728 / 41,128 | 15 / 8 min |
+| `jina-v2-base-code-161m` | embedder | **candidate to measure**; Apache-2.0 | not measured | — |
+| `jina-code-0.5b`, `jina-code-1.5b` | embedder | **candidate to measure; CC-BY-NC-4.0 (non-commercial)**, see below | not measured | — |
+| `qwen3-reranker-0.6b-q8` | reranker | on a branch, conversion not published | — | — |
+| `qwen3-reranker-4b-q4`, `mxbai-rerank-large-v2` | reranker | planned on the branch | — | — |
+
+- The small encoders were rejected **as the default** (§0). **Decided
+  2026-12-27:** `coderank-137m`, `granite-small-47m` and `minilm-l6-22m`
+  enter as `measured` options, never the default. Hybrid with
+  `granite-small-47m` scored 83.1 / 64.5 against the default's 83.1 / 70.1
+  on the calibration split (§0).
+- `rueca models list` gains the role, a tier and the measured CPU rate.
+  Tiers: `default` (gated by §11.2), `measured` (bench rows published),
+  `unmeasured` (a custom entry).
+
+**The Jina code embedders** (researched 2026-12-27; scores are Jina's
+own, from the [paper](https://arxiv.org/html/2508.21290), Table 2, which
+ran Qwen3-Embedding-0.6B on the same 25 tasks).
+
+| Model | Params | License | MTEB Code avg | Overall avg (25 tasks) | SWE-Bench | Runtime path |
+|---|---:|---|---:|---:|---:|---|
+| Qwen3-Embedding-0.6B (the default) | 0.6B | Apache-2.0 | 74.69 | 73.49 | 76.12 | official GGUF |
+| [jina-code-embeddings-0.5b](https://huggingface.co/jinaai/jina-code-embeddings-0.5b) | 494M | **CC-BY-NC-4.0** | 78.72 | 78.41 | 83.00 | [official GGUF](https://huggingface.co/jinaai/jina-code-embeddings-0.5b-GGUF): `Q8_0` 531 MB, `F16` 994 MB |
+| [jina-code-embeddings-1.5b](https://huggingface.co/jinaai/jina-code-embeddings-1.5b) | 1.54B | **CC-BY-NC-4.0** | 78.94 | 79.04 | 86.33 | official GGUF *(unverified: only the 0.5b repository was read)* |
+| [jina-embeddings-v2-base-code](https://huggingface.co/jinaai/jina-embeddings-v2-base-code) | 161M | Apache-2.0 | not in the paper | — | — | community GGUF only (e.g. `ggml-org/…-Q8_0-GGUF`) |
+
+- **Architecture.** The two new models are Qwen2.5-Coder decoders (`qwen2`,
+  which llama.cpp loads) with last-token pooling, 896 dimensions
+  (Matryoshka 64–896) and a 32,768-token context. Their GGUF card says
+  pooling **must** be `last`.
+- **Both sides take a prefix**, unlike Qwen3: the query
+  `Find the most relevant code snippet given the following query:\n` and
+  the document `Candidate code snippet:\n`. The manifest's
+  `document_prefix` is already in the embed key (§5.4).
+- **v2-base-code** is a JinaBERT encoder with mean pooling, 8,192 tokens
+  and no prefix. Its card gives no retrieval score, and its GGUF files are
+  community conversions; llama.cpp support for it is *(unverified)*.
+- **The license decides.** CC-BY-NC-4.0 is "avoid entirely" in RFC 0002 §2,
+  and §3.2 already excludes these two models. Naming a URL does not
+  redistribute weights, but a compiled-in preset still steers users to a
+  model they may not use commercially.
+- **So:** `jina-v2-base-code-161m` can be ported and measured like any
+  encoder. The two CC-BY-NC models are measured by the bench as custom
+  models (`RUECA_EMBED_MODEL`), which a deployer can already use at their
+  own responsibility. Whether they become flagged presets is open
+  question 9.
+
+**Selection by environment.** Arguments win over these, these over the
+files (§8.3).
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `RUECA_EMBED` | enables embedding (exists) | off |
+| `RUECA_EMBED_PRESET` | embedder preset (exists) | `qwen3-0.6b-q8` |
+| `RUECA_EMBED_MODEL` | path of a local GGUF embedder instead of a preset | unset |
+| `RUECA_EMBED_INSTRUCTION`, `RUECA_EMBED_QUERY_PREFIX`, `RUECA_EMBED_POOLING` | with `RUECA_EMBED_MODEL`: query format; pooling only when the GGUF does not declare it | none |
+| `RUECA_MODELS_FILE` | a TOML file of extra catalogue entries | unset |
+| `RUECA_RERANK` | enables the reranker stage (on a branch) | off, in every mode |
+| `RUECA_RERANK_PRESET`, `RUECA_RERANK_K` | reranker preset and depth (on a branch) | the catalogue's first available reranker, 50 |
+| `RUECA_EMBED_BACKEND` | §18.2 | `auto` |
+| `RUECA_MODEL_DIR`, `RUECA_VECTOR_DIR` | weights and vector cache locations (exist) | in the store |
+
+**Custom models.**
+
+- `RUECA_EMBED_MODEL=/models/x.gguf` is the short form. Width, context and
+  pooling come from the GGUF metadata; the file's sha256 is computed once
+  and recorded; the preset name shown is `custom:<file stem>`.
+- `RUECA_MODELS_FILE` is the full form: entries with the manifest's own
+  fields, selected by name like any preset.
+
+  ```toml
+  [[model]]
+  name = "acme-code-embed"        # used as custom:acme-code-embed
+  role = "embedder"               # or "reranker"
+  url = "https://models.acme.internal/acme-code-embed-q8.gguf"
+  sha256 = "…"
+  dims = 768
+  pooling = "cls"                 # last | cls | mean
+  query_prefix = "Represent this query for searching relevant code: "
+  license = "Apache-2.0"
+  ```
+
+- Downloads keep §4.4's rule: only `rueca models pull` downloads, and it
+  verifies the sha256. Custom entries are `unmeasured`; the bench can
+  measure them (§18.8).
+
+**Switching models.** The identity rules of §5.4 already forbid mixing: a
+different file is a different embed key, cache directory and model key.
+What this amendment adds is serving through the switch.
+
+1. The **target** model is the configured one. The **serving** model of a
+   snapshot is the one in its registered segment's `vectors.meta`.
+2. While target coverage is below the switch threshold, each publication
+   carries the serving model's cached vectors for the symbols that still
+   exist. No work is spent on the serving model; new symbols rank by the
+   lexical-only rule.
+3. The target's vectors accumulate in their own cache directory, resumably
+   (§18.4). `retrieval.model` names the serving model; `coverage` and
+   `rueca status` show both: `qwen3-0.6b-q8 98.9% → coderank-137m 41%
+   (ETA 22 min)`.
+4. At the threshold the snapshot is republished with the target's vectors
+   and queries load the target's query model. The threshold is
+   `RUECA_EMBED_SWITCH_COVERAGE`, default `1.0` (complete; decided
+   2026-12-27, lowered only after §18.8's partial-coverage rows). It
+   applies to a cold index too: below `1.0`, vectors are first published
+   when coverage reaches it, and again when complete.
+5. **Queries need both weights during the switch.** A machine without the
+   serving model's weights answers lexically with a warning, as today.
+6. **Garbage collection.** A cache directory no registered segment names
+   is unreferenced. `rueca vectors gc` deletes it locally; service mode
+   uses RFC 0008 §5.8's sweep and grace. A directory under
+   `RUECA_VECTOR_DIR` is shared by stores Rueca cannot see, so it is
+   deleted only by name.
+7. **Organizations** have one model key (§10). Members flip together:
+   `rueca index --org --embed` embeds every member into the cache, then
+   republishes them all; the service updater does the same once every
+   default-branch snapshot is complete. Decided 2026-12-27: there is no
+   mixed window.
+
+Rerankers store nothing, so changing one takes effect on the next query.
+
+**Validation.** Each is an error at start-up (`rueca serve`) or before
+anything is published (`rueca index`), naming the variable:
+
+- an unknown preset (the names are listed), or a preset of the wrong role;
+- `RUECA_EMBED_PRESET` and `RUECA_EMBED_MODEL` both set;
+- a custom file that is missing, whose sha256 differs, whose width differs
+  from `dims`, whose GGUF declares no pooling and none is given, or whose
+  context is below the token budget;
+- a backend the build lacks; a thread, reserve or coverage value that does
+  not parse or is out of range;
+- an endpoint without `allow_remote` where §3.5 requires it, or failing
+  its probe (§18.6);
+- in service mode, an indexer whose model differs from the one recorded
+  in the organization's generation: it refuses `embed` jobs.
+
+### 18.6 Endpoints
+
+Two kinds, and only the first keeps queries on the local CPU.
+
+**Accelerator endpoint**, for a model the catalogue also has as a file.
+
+| Variable | Meaning |
+|---|---|
+| `RUECA_EMBED_ENDPOINT` | base URL of an OpenAI-compatible server (`POST /v1/embeddings`): TEI, llama-server, vLLM |
+| `RUECA_EMBED_ENDPOINT_MODEL` | the model name the server expects |
+| `RUECA_EMBED_ENDPOINT_KEY` | bearer token, optional |
+
+- Bulk texts go to the endpoint; queries are embedded locally on the CPU
+  with the preset's file. The vectors take the preset's embed key and the
+  audit record says `backend: "endpoint"`.
+- **Probe.** Before the first batch, a fixed set of texts is embedded both
+  ways; the job refuses to start unless the mean cosine is ≥ 0.99
+  *(default)*. A server running other weights, another pooling or a
+  missing end-of-text token (§4.4) fails it.
+- Code leaves the process, so §3.5 applies: inside an organization or a
+  service deployment it needs `[retrieval] allow_remote = true`. URLs pass
+  RFC 0008 §9.2's allowlist.
+
+**Provider presets** (`remote:voyage/…`, `remote:openai/…`,
+`remote:gemini/…`, Cohere and Voyage rerank; on a branch). There are no
+local weights, so the query is embedded by the provider too. **Decided
+2026-12-27:** they stay, opt-in under `allow_remote`, as the one
+documented exception to "queries on the local machine".
+
+**Reranker endpoint**: `RUECA_RERANK_ENDPOINT`, `_MODEL`, `_KEY`, the
+Cohere-shaped rerank request the branch implements. Which self-hosted
+servers accept it is *(unverified)*; PR C checks TEI and llama-server.
+
+### 18.7 What this supersedes
+
+- **§3.1**: "optional; GPU" becomes "optional; slow on a CPU" (§18.5).
+- **§7.5, §8.1**: the reranker is off by default in every mode. Its gate
+  decides what the project recommends, not what a deployer may enable.
+- **§8.3, §15 question 8**: service mode has no GPU default. Its default
+  embedder is the local default; a larger preset is the deployer's choice.
+- **§8.4**: the query model runs on the CPU by default (§18.2).
+- **§5.6**: publication follows §18.4; the cost table stays as estimates.
+
+### 18.8 Measurement
+
+Per preset, the bench reports; it gates only what the project controls.
+
+| Reported per preset | How |
+|---|---|
+| Quality on the existing suites | S1 calibration (`raw`, `kw`) and the CoIR cheap profile (§11.1), with the preset's tier |
+| CPU throughput | tokens/s and symbols/s at 1, 2, 4, 8 and `usable − reserve` threads, `rueca embed --bench --cpu --threads N`, with the host's CPU model and core counts |
+| Cold embed of the S1 corpora on a CPU | wall time, peak resident memory |
+| ETA accuracy | the ETA at 10%, 25% and 50% progress against the real finish, as absolute percentage error |
+| Query latency under load | hybrid and lexical p95 on a warm server while a bulk job runs with default settings |
+| Partial coverage | File Acc@5 and Function Acc@10 with vectors masked to 50%, 75%, 90% and 99% (the scoring rule of §18.4) |
+
+- **No quality floor on a deployer's model.** A preset below the default
+  is shown as such, not refused.
+- **§11.2's gates stay**, on the default preset.
+- **One new floor**, a property of the runtime and not of a model: with
+  the default preset and default reserve, hybrid p95 stays ≤ 300 ms and
+  lexical p95 ≤ 100 ms (§11.2's floors) while a bulk job runs on the same
+  machine.
+- Throughput and ETA rows are reported, never gated: they depend on
+  hardware the project does not choose.
+
+### 18.9 Phasing
+
+| PR | Delivers | Acceptance |
+|---|---|---|
+| A. Budget, progress, coverage | `usable` with the container quota; `RUECA_EMBED_THREADS`, `_RESERVE_CORES`, `_QUERY_THREADS`, `_QUERY_BACKEND`, `_NICE`; the reserve for the rest of indexing in `--role all`; the CPU query embedder; the progress record, the terminal line, `rueca status`; `retrieval.coverage` and `eta_s`; publication rule 2 of §18.4; signal handling | The budget table as unit tests over injected core counts; a run killed mid-way resumes and embeds only what was missing (test, counting embed calls); §18.8's latency-under-load floor; after a one-file change queries stay hybrid (test); ETA error and the partial-coverage rows reported |
+| B. Registry | Encoder presets ported from the branches as `measured` (pooling and prefix per preset); the Jina candidates measured; roles and tiers in `rueca models list`; `RUECA_EMBED_MODEL`, `RUECA_MODELS_FILE`; `rueca models import`; switching (§18.5) and `rueca vectors gc`; `RUECA_EMBED_BACKEND` | A preset change keeps answers hybrid under the old `model` until the flip (test); no segment holds two model keys (test); an interrupted switch resumes; every validation error has a test; per-preset bench rows published |
+| C. Rerankers and endpoints | The reranker stage ported from the branch, off by default; `RUECA_RERANK*`; accelerator and reranker endpoints with the probe; `allow_remote`; the `vulkan` feature, source builds only, no CI job | With the reranker off, answers are byte-equal to before; reranker p95 on a CPU reported; the probe refuses a server with other weights (test against a mock); an endpoint without `allow_remote` is refused (test) |
+| D. Service mode | RFC 0008 §7.11 as amended: CPU `embed` jobs in their own slot, stall timeout, chunk objects, progress in the job, `/status` and metrics, query-only replicas, the organization flip | A CPU-only `all` deployment embeds the organization suite while lexical p95 ≤ 100 ms and push → queryable p95 ≤ 5 min hold; an indexer killed mid-job loses at most one checkpoint and another resumes (test); `/status` shows the ETA |
+
+A before B: the registry is of little use if a slower model starves the
+API or cannot be resumed. D needs A and B. C is independent of D.
+
+### 18.10 Open questions
+
+Eight were decided by the owner on 2026-12-27; one stays open.
+
+1. ~~**Queries on Apple silicon:** CPU always, or an opt-in GPU path?~~
+   Decided (§18.2): `RUECA_EMBED_QUERY_BACKEND`, default `cpu`; `auto` is
+   the opt-in.
+2. ~~**Provider presets** send the query to the provider. Keep them?~~
+   Decided (§18.6): kept, opt-in behind `allow_remote`, as the documented
+   exception.
+3. ~~**Switch threshold and partial scoring.**~~ Decided (§18.5): the
+   default stays `1.0`. It is lowered, and the lexical-only rule
+   confirmed, only after §18.8's partial-coverage rows.
+4. ~~**Small encoders in the catalogue.**~~ Decided (§18.5): yes, as
+   `measured` options, never the default.
+5. ~~**Organization flip:** together, or member by member?~~ Decided
+   (§18.5): all members together; no mixed window.
+6. ~~**A reserve for the rest of indexing.**~~ Decided (§18.3): in
+   `--role all` the same reserve applies to extraction and the tantivy
+   writer.
+7. ~~**Vulkan:** worth a CI job?~~ Decided (§18.2): a source-build
+   feature only, with no CI job for now.
+8. **Priority on macOS.** Niceness against a QoS class (§18.3). Open;
+   owned by PR A, decided by its measurement.
+9. ~~**Non-commercial models as compiled-in presets.**~~ Decided
+   (2026-12-27): no. RFC 0002 §2 stands: the project ships and recommends
+   no CC-BY-NC preset. The Jina code embedders stay reachable only as
+   custom models (`RUECA_EMBED_MODEL`, §18.5), on the deployer's own
+   licence terms.

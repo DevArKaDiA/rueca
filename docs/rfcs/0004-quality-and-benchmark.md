@@ -2,7 +2,10 @@
 
 - **Status:** Draft
 - **Created:** 2026-10-25
-- **Updated:** 2026-11-17
+- **Updated:** 2026-12-26
+- **Amended by:** [RFC 0007](0007-semantic-search.md) (2026-11-24): vector and hybrid arms, targets
+  calibrated (§6, §11, §13); (2026-12-26): embedding throughput, ETA
+  accuracy and per-preset quality are reported, not gated (§5, §6)
 - **Depends on:** [RFC 0001](0001-architecture.md) (§15 benchmark), [RFC 0003](0003-structured-data-and-languages.md) (§3 release gate)
 - **Amends:** [RFC 0001](0001-architecture.md) §15 (adoption gate), [RFC 0003](0003-structured-data-and-languages.md) §3 (statuses, parity row)
 
@@ -180,6 +183,25 @@ query latency p95 (warm segment, every S1/S3 query); index throughput.
 the JSON result), per tool, Rueca and cbm on the same queries. Reported
 only; the cheapest signal of agent cost that needs no agent.
 
+> [!NOTE]
+> *Amended by [RFC 0007](0007-semantic-search.md) §18.8 (2026-12-26):
+> three more families of numbers are **reported only**, per embedding
+> preset.*
+
+- **Embedding throughput on a CPU**: tokens/s and symbols/s at 1, 2, 4, 8
+  and "cores minus the reserve" threads, with the host's CPU and core
+  counts. It depends on hardware the project does not choose.
+- **ETA accuracy**: the ETA at 10%, 25% and 50% of a cold embed against
+  the real finish, as absolute percentage error.
+- **Quality per preset**: the localization rows of S1's calibration split
+  and the CoIR cheap profile for every catalogue preset. No floor applies
+  to a model a deployer chooses; §6's floors and RFC 0007 §11.2's gates
+  bind the default preset only.
+
+Query latency while a bulk embed runs is measured too. Its floor (lexical
+p95 ≤ 100 ms, hybrid ≤ 300 ms, default preset and reserve) is an
+acceptance gate of RFC 0007 §18.9, not a language status floor of §6.
+
 ## 6. Floors, targets and statuses
 
 | Family | Metric | Floor (`stable`) | Target |
@@ -196,6 +218,7 @@ only; the cheapest signal of agent cost that needs no agent.
 | Health | Files with parse errors | ≤ 2% | ≤ 0.5% |
 | Health | Query latency p95 | ≤ 100 ms | ≤ 20 ms |
 | Efficiency | Tokens per answer | — (reported) | ≤ 50% of cbm |
+| Efficiency | Embedding throughput, ETA error, quality per non-default preset (RFC 0007 §18.8) | — (reported) | — |
 
 The localization targets (80 / 65) are deliberately above every result
 measured so far (best today: 67 / 52 overall) and above the plain-text
