@@ -91,6 +91,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod contracts;
 mod embed;
 mod models;
+mod progress;
 mod serve;
 mod service;
 
@@ -329,10 +330,18 @@ fn main() -> ExitCode {
                     cmd_index_org_ref(&store, &org, RefCmd { path, repo, name, remove, threads, embed: None }, out)
                 }
                 (Some(org), None) => cmd_index_org(&store, &org, path, repo, cli.json, cli.pretty, threads),
-                (None, Some(name)) => embed_config(&store, arg)
-                    .and_then(|embed| cmd_index_ref(&store, RefCmd { path, repo, name, remove, threads, embed }, out)),
-                (None, None) => embed_config(&store, arg)
-                    .and_then(|embed| cmd_index(&store, IndexCmd { path, repo, threads, embed }, out)),
+                (None, ref_name) => embed_config(&store, arg).and_then(|mut embed| {
+                    // The progress line and SIGINT / SIGTERM (RFC 0007 §18.4).
+                    let ui = embed.as_mut().map(progress::attach);
+                    let done = match ref_name {
+                        Some(name) => cmd_index_ref(&store, RefCmd { path, repo, name, remove, threads, embed }, out),
+                        None => cmd_index(&store, IndexCmd { path, repo, threads, embed }, out),
+                    };
+                    if let Some(ui) = &ui {
+                        ui.finish();
+                    }
+                    done
+                }),
             }
         }
         Command::Query { tool, args, text, experimental_code_mode, code_file } => {
@@ -378,10 +387,18 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("rueca: {err:#}");
-            ExitCode::FAILURE
-        }
+        Err(err) => match err.downcast_ref::<rueca_index::Interrupted>() {
+            // Stopped by SIGINT / SIGTERM between two batches: what was
+            // embedded is saved, and the status is a shell's for SIGINT.
+            Some(stop) => {
+                eprintln!("rueca: {stop}");
+                ExitCode::from(progress::INTERRUPTED_STATUS)
+            }
+            None => {
+                eprintln!("rueca: {err:#}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 
@@ -389,7 +406,9 @@ fn init_logging(verbose: u8, serving: bool) {
     let default = match verbose {
         0 if serving => "info",
         // llama.cpp reports model-file quirks as warnings on every load.
-        // The vectors pass reports its progress (cache hits, tokens/s).
+        // On a terminal the vectors pass draws one progress line; elsewhere
+        // it logs its progress (cache hits, coverage, tokens/s, ETA).
+        0 if std::io::stderr().is_terminal() => "warn,llama-cpp-2=error",
         0 => "warn,rueca_index::vectors=info,llama-cpp-2=error",
         1 => "debug",
         _ => "trace",
@@ -425,6 +444,11 @@ fn embed_arg(flag: Option<&str>, no_embed: bool) -> rueca_embed::EmbedArg<'_> {
 /// only chooses the preset and width
 /// ([`rueca_embed::RetrievalConfig::index_preset`]). An enabled run is
 /// explicit: missing weights are an error, never a download.
+///
+/// The thread budget is `rueca index`'s (RFC 0007 §18.3): every usable
+/// core but one, at a lower priority, unless `RUECA_EMBED_THREADS`,
+/// `RUECA_EMBED_RESERVE_CORES`, `RUECA_EMBED_NICE`, `RUECA_EMBED_BACKEND`
+/// or their `[retrieval]` keys say otherwise.
 fn embed_config(store: &Path, arg: rueca_embed::EmbedArg<'_>) -> anyhow::Result<Option<rueca_index::EmbedConfig>> {
     let file = rueca_embed::RetrievalConfig::load(store)?;
     let env = |k: &str| std::env::var(k).ok();
@@ -433,7 +457,25 @@ fn embed_config(store: &Path, arg: rueca_embed::EmbedArg<'_>) -> anyhow::Result<
         env(rueca_embed::config::EMBED_ENV).as_deref(),
         env(rueca_embed::config::EMBED_PRESET_ENV).as_deref(),
     );
-    Ok(preset.map(|preset| rueca_index::EmbedConfig { preset, dims: file.dims, ..rueca_index::EmbedConfig::default() }))
+    let Some(preset) = preset else { return Ok(None) };
+    use rueca_embed::budget::{Context, Cores, Settings};
+    let budget = Settings::resolve(&file, &env)?.bulk(Context::Index, Cores::detect(), None);
+    if budget.oversubscribed {
+        eprintln!(
+            "rueca: warning: {} embedding threads on {} usable cores ({})",
+            budget.threads,
+            budget.usable,
+            rueca_embed::budget::THREADS_ENV
+        );
+    }
+    Ok(Some(rueca_index::EmbedConfig {
+        preset,
+        dims: file.dims,
+        threads: Some(budget.threads),
+        cpu: budget.cpu,
+        nice: budget.nice,
+        ..rueca_index::EmbedConfig::default()
+    }))
 }
 
 fn cmd_index(store: &Path, cmd: IndexCmd, out: Output) -> anyhow::Result<()> {
@@ -496,7 +538,7 @@ fn print_index_details(report: &rueca_index::IndexReport) {
     println!("  segment:    {} ({}) in {} ms", s.id, human_bytes(s.bytes), report.duration_ms);
     if let Some(v) = &report.vectors {
         println!(
-            "  vectors:    {} symbols ({}, {} dims): {} cached, {} embedded in {} ms, {} publication{}",
+            "  vectors:    {} symbols ({}, {} dims): {} cached, {} embedded in {} ms, {} publication{}{}",
             v.units,
             v.preset,
             v.dims,
@@ -504,7 +546,9 @@ fn print_index_details(report: &rueca_index::IndexReport) {
             v.embedded,
             v.embed_ms,
             v.publications,
-            if v.publications == 1 { "" } else { "s" }
+            if v.publications == 1 { "" } else { "s" },
+            // Queries stayed hybrid while the rest was embedded (RFC 0007 §18.4).
+            if v.kept > 0 { format!(" (the first kept {} vectors)", v.kept) } else { String::new() }
         );
     }
 }
@@ -1098,6 +1142,17 @@ fn root_row(st: &Store, e: &CatalogEntry, now: u64) -> Value {
         }
         Err(err) => row["error"] = json!(err.to_string()),
     }
+    // A vectors pass that is not done (RFC 0007 §18.4): running,
+    // interrupted or failed, with its progress.
+    let embedding = rueca_segment::progress::read_progress(&st.dir, &e.root)
+        .filter(|p| p.state != rueca_segment::progress::EmbedState::Done);
+    if let Some(p) = embedding {
+        if row.get("vectors").is_none() {
+            row["vectors"] = json!({ "preset": p.preset });
+        }
+        row["vectors"]["status"] = json!(progress::status_cell(&p));
+        row["vectors"]["embedding"] = progress::status_json(&p);
+    }
     row
 }
 
@@ -1208,7 +1263,8 @@ fn print_roots(rows: &[Value]) {
 }
 
 /// The table cells of a working-tree row (`VECTORS`: the preset that
-/// embedded the snapshot, `-` for a lexical one).
+/// embedded the snapshot, `-` for a lexical one; while a vectors pass is
+/// not done, `preset 5.5% (ETA 4 h 09 min)` or `preset 5.5% interrupted`).
 fn table_cells(r: &Value) -> [String; 9] {
     let commit = r["commit"].as_str().map(|c| format!("{}{}", short(c), if r["dirty"] == true { "*" } else { "" }));
     let num = |k: &str| r[k].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "?".into());
@@ -1220,7 +1276,7 @@ fn table_cells(r: &Value) -> [String; 9] {
         num("nodes"),
         num("edges"),
         num("files"),
-        r["vectors"]["preset"].as_str().unwrap_or("-").to_string(),
+        r["vectors"]["status"].as_str().or(r["vectors"]["preset"].as_str()).unwrap_or("-").to_string(),
         human_age(r["age_secs"].as_u64().unwrap_or(0)),
     ]
 }

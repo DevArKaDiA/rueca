@@ -40,7 +40,7 @@ use rueca_service::{RefKind, Retention, ServiceStore};
 use rueca_storage::Storage;
 use serde_json::{Value, json};
 
-use crate::config::ServiceConfig;
+use crate::config::{Role, ServiceConfig};
 use crate::metrics::Metrics;
 use crate::units::{Dur, Size};
 
@@ -178,7 +178,7 @@ pub fn worker_limits(c: &ServiceConfig) -> WorkerLimits {
 }
 
 /// The runner: [`ChildRunner`] starting this executable's `index-worker`.
-fn child_runner(c: &ServiceConfig, git: GitAccess) -> anyhow::Result<ChildRunner> {
+fn child_runner(c: &ServiceConfig, git: GitAccess, role: Role) -> anyhow::Result<ChildRunner> {
     let limits = worker_limits(c);
     if limits.address_space.is_some() && !address_space_enforced() {
         tracing::warn!(
@@ -187,11 +187,29 @@ fn child_runner(c: &ServiceConfig, git: GitAccess) -> anyhow::Result<ChildRunner
     }
     let worker = WorkerCommand::current_exe(limits)?;
     let mut runner = ChildRunner::new(mirror_dir(c), git, budget(c), worker);
-    runner.threads = c.indexing.threads.filter(|t| *t > 0).map(|t| t as usize);
+    runner.threads = c.indexing.threads.filter(|t| *t > 0).map(|t| t as usize).or_else(|| shared_machine_threads(role));
     if let Some(age) = c.indexing.mirror_max_age {
         runner.mirror_max_age = age.0;
     }
     Ok(runner)
+}
+
+/// Worker threads when `[indexing] threads` is 0 (RFC 0007 §18.3): with
+/// `--role all` the API answers from the same machine, so extraction,
+/// resolution and the tantivy writer leave the embedding reserve free
+/// (`usable − reserve`, 2 cores unless `RUECA_EMBED_RESERVE_CORES` says
+/// otherwise). `--role indexer` keeps every core (`None`).
+fn shared_machine_threads(role: Role) -> Option<usize> {
+    use rueca_embed::budget::{Context, Cores, Settings};
+    if role != Role::All {
+        return None;
+    }
+    let settings = Settings::resolve(&rueca_embed::RetrievalConfig::default(), &|k| std::env::var(k).ok())
+        .unwrap_or_else(|e| {
+            tracing::warn!("{e}; using the default reserve");
+            Settings::default()
+        });
+    Some(settings.indexing_threads(Context::ServeAll, Cores::detect()))
 }
 
 /// `[indexing].mirror_dir`, by default `<store dir>/service-mirrors`.
@@ -259,7 +277,13 @@ pub struct Indexer {
 
 impl Indexer {
     /// Builds the role over `storage` for organization `org`.
-    pub fn new(c: &ServiceConfig, storage: Arc<dyn Storage>, org: &str, metrics: Metrics) -> anyhow::Result<Indexer> {
+    pub fn new(
+        c: &ServiceConfig,
+        storage: Arc<dyn Storage>,
+        org: &str,
+        metrics: Metrics,
+        role: Role,
+    ) -> anyhow::Result<Indexer> {
         let i = &c.indexing;
         let credentials = i
             .credentials
@@ -271,7 +295,7 @@ impl Indexer {
         let staging = ServiceStore::open_with_storage(storage.clone(), &facts_dir(c), org)?;
         let owner = instance_id();
         let specs = repo_specs(c)?;
-        let runner = child_runner(c, (*git).clone())?;
+        let runner = child_runner(c, (*git).clone(), role)?;
         let updater = if i.org_updater.unwrap_or(true) {
             let svc = ServiceStore::with_storage(storage, &mirrors.join("store"), org)?;
             let lister: Arc<dyn RemoteLister> = git.clone();

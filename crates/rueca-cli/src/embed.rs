@@ -50,7 +50,8 @@ pub struct EmbedArgs {
     /// Run on the CPU even when a GPU backend is available.
     #[arg(long)]
     cpu: bool,
-    /// Worker threads (default: physical cores).
+    /// Worker threads (default: `RUECA_EMBED_THREADS`, else every usable
+    /// core: performance or physical cores within the CPU quota).
     #[arg(long, value_name = "N")]
     threads: Option<usize>,
     /// Query instruction (default: the preset's).
@@ -101,13 +102,23 @@ struct Record {
 pub fn run(store: &Path, args: &EmbedArgs, pretty: bool) -> anyhow::Result<()> {
     let config = RetrievalConfig::load(store)?;
     let preset = rueca_embed::preset(config.preset_or_default(args.preset.as_deref()))?;
+    // A measurement tool (RFC 0007 §18.3): every usable core and its own
+    // priority, unless the environment or `--threads` say otherwise.
+    use rueca_embed::budget::{Context, Cores, Settings};
+    let budget =
+        Settings::resolve(&config, &|k| std::env::var(k).ok())?.bulk(Context::EmbedTool, Cores::detect(), args.threads);
+    if !args.info
+        && let Err(e) = rueca_embed::budget::lower_priority(budget.nice)
+    {
+        tracing::warn!("cannot lower the process priority: {e}");
+    }
     let opts = EmbedOptions {
         dims: args.dims,
         max_tokens: args.max_tokens,
         query_max_tokens: None,
         batch_tokens: args.batch,
-        threads: args.threads,
-        cpu: args.cpu,
+        threads: Some(budget.threads),
+        cpu: args.cpu || budget.cpu,
         query_instruction: args.instruction.clone(),
         text_builder_version: rueca_embed::TEXT_BUILDER_VERSION,
     };
