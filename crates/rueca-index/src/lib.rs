@@ -406,10 +406,6 @@ pub fn index_worktree_with_embedder(
     // 5. Write and register; with vectors, lexical first unless every
     // vector is cached (RFC 0007 §5.6).
     let t = Instant::now();
-    if opts.embed.is_none() {
-        // A lexical run: the entry is not being embedded any more.
-        rueca_segment::progress::remove_progress(&opts.store, &root_str);
-    }
     let pass = prepare_vectors(&out.graph, &root, &contents, opts.embed.as_ref(), loader, &opts.store)?;
     let embed_prepare_ms = t.elapsed().as_millis() as u64;
     let source = WorktreeContent { root: &root, contents: std::sync::Mutex::new(contents), absent: absent_paths };
@@ -481,7 +477,8 @@ fn absent_inputs(absent: &[AbsentFile], walked: &[String], registry: &Registry) 
 }
 
 /// The vectors pass up to the cache lookup, or `None` when the run stays
-/// lexical (no [`IndexOptions::embed`], or): an embedding that is not [`EmbedConfig::required`] and whose
+/// lexical (no [`IndexOptions::embed`], which also drops the entry's
+/// progress record; or): an embedding that is not [`EmbedConfig::required`] and whose
 /// preset, weights or cache are unusable warns instead of failing. Required
 /// failures (every `rueca index --embed` / `RUECA_EMBED`) are errors before
 /// anything is published.
@@ -493,7 +490,12 @@ fn prepare_vectors(
     loader: &dyn EmbedderLoader,
     store: &Path,
 ) -> anyhow::Result<Option<vectors::Pass>> {
-    let Some(cfg) = cfg else { return Ok(None) };
+    let root_str = root.to_string_lossy();
+    let Some(cfg) = cfg else {
+        // A lexical run: the entry is not being embedded any more.
+        rueca_segment::progress::remove_progress(store, &root_str);
+        return Ok(None);
+    };
     let read = |f: &FileEntry| -> anyhow::Result<Vec<u8>> {
         if let Some(b) = contents.get(&f.path) {
             return Ok(b.clone());
@@ -502,7 +504,6 @@ fn prepare_vectors(
         anyhow::ensure!(git_blob_sha(&bytes) == f.blob_sha, "{} changed while indexing", f.path);
         Ok(bytes)
     };
-    let root_str = root.to_string_lossy();
     let pass = vectors::Pass::prepare(graph, &read, cfg, loader, store, &root_str).and_then(|p| {
         if !p.all_cached() {
             loader.check(cfg)?;

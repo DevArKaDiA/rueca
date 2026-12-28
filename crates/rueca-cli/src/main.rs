@@ -330,18 +330,10 @@ fn main() -> ExitCode {
                     cmd_index_org_ref(&store, &org, RefCmd { path, repo, name, remove, threads, embed: None }, out)
                 }
                 (Some(org), None) => cmd_index_org(&store, &org, path, repo, cli.json, cli.pretty, threads),
-                (None, ref_name) => embed_config(&store, arg).and_then(|mut embed| {
-                    // The progress line and SIGINT / SIGTERM (RFC 0007 §18.4).
-                    let ui = embed.as_mut().map(progress::attach);
-                    let done = match ref_name {
-                        Some(name) => cmd_index_ref(&store, RefCmd { path, repo, name, remove, threads, embed }, out),
-                        None => cmd_index(&store, IndexCmd { path, repo, threads, embed }, out),
-                    };
-                    if let Some(ui) = &ui {
-                        ui.finish();
-                    }
-                    done
-                }),
+                (None, ref_name) => {
+                    let cmd = IndexCmd { path, repo, threads, embed: None };
+                    cmd_index_local(&store, cmd, ref_name.map(|name| (name, remove)), arg, out)
+                }
             }
         }
         Command::Query { tool, args, text, experimental_code_mode, code_file } => {
@@ -387,19 +379,48 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) => match err.downcast_ref::<rueca_index::Interrupted>() {
-            // Stopped by SIGINT / SIGTERM between two batches: what was
-            // embedded is saved, and the status is a shell's for SIGINT.
-            Some(stop) => {
-                eprintln!("rueca: {stop}");
-                ExitCode::from(progress::INTERRUPTED_STATUS)
-            }
-            None => {
-                eprintln!("rueca: {err:#}");
-                ExitCode::FAILURE
-            }
-        },
+        Err(err) => failure(&err),
     }
+}
+
+/// Reports `err` and gives the exit status. A vectors pass stopped by
+/// SIGINT / SIGTERM between two batches is status 130, as a shell reports
+/// SIGINT: what it embedded is saved.
+fn failure(err: &anyhow::Error) -> ExitCode {
+    match err.downcast_ref::<rueca_index::Interrupted>() {
+        Some(stop) => {
+            eprintln!("rueca: {stop}");
+            ExitCode::from(progress::INTERRUPTED_STATUS)
+        }
+        None => {
+            eprintln!("rueca: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `rueca index [PATH]` outside an organization, of the working tree or
+/// of `ref_snapshot` (`--ref NAME`, with `--remove`), with the embedding
+/// `arg` asks for, its progress line and SIGINT / SIGTERM handling (RFC
+/// 0007 §18.4).
+fn cmd_index_local(
+    store: &Path,
+    cmd: IndexCmd,
+    ref_snapshot: Option<(String, bool)>,
+    arg: rueca_embed::EmbedArg<'_>,
+    out: Output,
+) -> anyhow::Result<()> {
+    let mut embed = embed_config(store, arg)?;
+    let ui = embed.as_mut().map(progress::attach);
+    let IndexCmd { path, repo, threads, .. } = cmd;
+    let done = match ref_snapshot {
+        Some((name, remove)) => cmd_index_ref(store, RefCmd { path, repo, name, remove, threads, embed }, out),
+        None => cmd_index(store, IndexCmd { path, repo, threads, embed }, out),
+    };
+    if let Some(ui) = &ui {
+        ui.finish();
+    }
+    done
 }
 
 fn init_logging(verbose: u8, serving: bool) {
