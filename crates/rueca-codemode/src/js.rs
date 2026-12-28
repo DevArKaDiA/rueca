@@ -184,10 +184,17 @@ impl Run {
     fn drive<'js>(&self, ctx: &Ctx<'js>, promise: &Promise<'js>, host: &mut dyn Host) -> Result<Ended, Ended> {
         let deadline = self.state.borrow().deadline();
         loop {
-            while ctx.execute_pending_job() {
+            // `drain_jobs` runs the queue until it is empty or a job throws
+            // (the interrupt handler's deadline error included); calling it
+            // again continues with the jobs left, as the per-job loop did.
+            loop {
+                let drained = ctx.drain_jobs().is_ok();
                 if Instant::now() >= deadline {
                     self.timed_out.set(true);
                     return Ok(Ended::Stalled);
+                }
+                if drained {
+                    break;
                 }
             }
             if promise.state() != PromiseState::Pending {
