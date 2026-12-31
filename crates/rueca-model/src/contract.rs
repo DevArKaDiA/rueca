@@ -150,6 +150,47 @@ pub struct ContractHint {
     /// Short lowercase name of the framework or spec: `flask`, `express`,
     /// `requests`, `openapi`, `proto`, `grpc-python`, …
     pub framework: String,
+    /// `Provides`: the handler a route names when it is declared in another
+    /// file (Laravel `[UserController::class, 'show']`,
+    /// `'UserController@show'`); `None` when `owner` already is the handler
+    /// or the route has none (a closure). The resolver puts the row on the
+    /// handler it finds, else on `owner`.
+    pub handler: Option<HandlerRef>,
+}
+
+/// A route handler named by qualified name ([`ContractHint::handler`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandlerRef {
+    /// Qualified name in the pack's naming. PHP:
+    /// `App\Http\Controllers\UserController::show` (`::__invoke` for an
+    /// invokable controller).
+    pub name: String,
+    /// The name is relative to the namespace of the file's
+    /// [`RouteMount`]s (a Laravel string action under
+    /// `Route::namespace(…)`); `false` = fully qualified.
+    pub relative: bool,
+}
+
+/// A route file mounted by another file: Laravel
+/// `Route::prefix('api')->namespace($this->namespace)->group(base_path('routes/api.php'))`,
+/// a `require` inside a route group, `withRouting(api: …)`. The routes of
+/// the target file get the prefix; its relative handlers the namespace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteMount {
+    /// The mounted file: a path as in a path import
+    /// (`__DIR__/../routes/api.php`, `routes/api.php`).
+    pub target: String,
+    /// `target` is relative to the application root (Laravel
+    /// `base_path(…)`): the nearest directory above the mounting file that
+    /// holds it.
+    pub from_root: bool,
+    /// Path prefix of the mount, outer groups first (`api/v1`); empty when
+    /// there is none. Non-literal prefixes are left out.
+    pub prefix: String,
+    /// Handler namespace of the mount (`App\Http\Controllers`): empty =
+    /// none, `None` = not literal (unknown).
+    pub namespace: Option<String>,
+    pub span: Span,
 }
 
 impl ContractHint {

@@ -233,6 +233,7 @@ impl<'s> Extractor<'s> {
             parse_errors,
             line_count,
             contracts: Vec::new(),
+            mounts: Vec::new(),
         }
     }
 

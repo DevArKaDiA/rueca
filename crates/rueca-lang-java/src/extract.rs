@@ -98,6 +98,7 @@ pub(crate) fn extract(source: &[u8], budget: &Budget) -> Result<FileFacts, Extra
         parse_errors: count_errors(&tree),
         line_count: line_count(source),
         contracts,
+        mounts: Vec::new(),
     })
 }
 

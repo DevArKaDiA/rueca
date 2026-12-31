@@ -154,6 +154,7 @@ impl<'s> Extractor<'s> {
             span: d.span,
             owner: Some(id),
             framework: FRAMEWORK.to_string(),
+            handler: None,
         };
         self.facts.contracts.push(hint);
     }

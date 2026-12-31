@@ -4,6 +4,22 @@
 //! - Every `FileFacts::contracts` hint becomes a row of the contract table
 //!   (`ResolvedGraph::contracts`), placed on its owner definition's node, or
 //!   on the file node when it has no owner (or the owner is out of range).
+//! - **Handlers in other files** (`ContractHint::handler`; PHP: Laravel
+//!   `'Controller@method'`, `[Controller::class, 'method']`). The row goes
+//!   on the method the name resolves to (own or inherited), on the class
+//!   when it has no such method (one from a vendor trait), else stays on
+//!   the owner; its file and span stay those of the route declaration. A
+//!   `REFERENCES` edge (`Contract`, 0.9) links the declaration's owner to
+//!   the handler.
+//! - **Mounts** (`FileFacts::mounts`, `RouteMount`). The routes of a file
+//!   another file mounts get the mount's path prefix, and their relative
+//!   handlers its namespace; mounts chain (a route file that includes
+//!   another inside a group), and a file mounted twice gets one row per
+//!   prefix. A file nothing mounts keeps its paths (`/api` first for a
+//!   Laravel `routes/api.php`, the framework's default) and an unknown
+//!   namespace: a relative handler then resolves as written, else as the
+//!   only class whose qualified name ends with it. A handler under a
+//!   namespace that is not literal resolves to nothing.
 //! - A service marker `S/*` (`rueca_model::contract::ANY_METHOD`) on a
 //!   type is no row: it becomes one `Provides` row `S/<Method>` per method
 //!   of the type (in any file of its package) shaped like an RPC handler —
@@ -36,8 +52,8 @@
 //!   nothing get no edge (they stay in the table, dangling).
 
 use rueca_model::contract::{
-    AMBIGUOUS_CONFIDENCE, ANY_METHOD, ANY_SERVICE, is_test_source, match_bucket as bucket, match_confidence, rpc_key,
-    truncate_raw,
+    AMBIGUOUS_CONFIDENCE, ANY_METHOD, ANY_SERVICE, HandlerRef, RouteMount, http_key, is_test_source,
+    match_bucket as bucket, match_confidence, rpc_key, truncate_raw,
 };
 use rueca_model::{ContractHint, ContractKind, ContractRow, ContractSide};
 
@@ -46,36 +62,184 @@ use super::*;
 /// One contract edge to add: `(src, dst, kind, meta)`.
 pub(crate) type ContractEdge = (NodeId, NodeId, EdgeKind, EdgeMeta);
 
-impl Resolver<'_> {
+/// Where the routes of a mounted file live: the path prefix and handler
+/// namespace of the `RouteMount`s that lead to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MountCtx {
+    prefix: String,
+    /// Empty = none; `None` = unknown (not literal, or nothing mounts the
+    /// file).
+    namespace: Option<String>,
+}
+
+/// Contexts kept for one file (a route file mounted under several
+/// prefixes gets one row per prefix).
+const MAX_MOUNT_CONTEXTS: usize = 8;
+
+/// Mounts followed from a file to the one that mounts it.
+const MAX_MOUNT_DEPTH: usize = 4;
+
+/// Mounted file → the files mounting it, with the mount.
+type Mounts<'a> = HashMap<FileId, Vec<(FileId, &'a RouteMount)>>;
+
+impl<'a> Resolver<'a> {
     /// The contract table: every hint of every file, in file then hint
-    /// order, on its owner's node (else the file node); service markers
-    /// expanded (see the module docs).
-    pub(crate) fn contract_rows(&self) -> Vec<ContractRow> {
+    /// order, on its handler's node, else its owner's (else the file
+    /// node); service markers expanded and mounts applied (see the module
+    /// docs). Also the `REFERENCES` edges from a route declaration to the
+    /// handler it names.
+    pub(crate) fn contract_rows(&self) -> (Vec<ContractRow>, Vec<ContractEdge>) {
+        let mounts = self.route_mounts();
         let mut rows = Vec::new();
+        let mut edges = Vec::new();
         for (i, f) in self.files.iter().enumerate() {
             let Some(facts) = f.facts.as_ref() else { continue };
+            let mut contexts: Option<Vec<MountCtx>> = None;
             for h in &facts.contracts {
                 let owner = h.owner.and_then(|o| self.def_node[i].get(o as usize).copied());
-                match (service_marker(h), owner) {
-                    (Some(svc), Some(ty)) => rows.extend(self.served_rows(ty, svc, &h.framework)),
-                    (Some(_), None) => {}
-                    (None, _) => rows.push(ContractRow {
-                        node: owner.unwrap_or(self.file_node[i]),
-                        side: h.side,
-                        kind: h.kind,
-                        key: h.key.clone(),
-                        raw: h.raw.clone(),
-                        file: i as FileId,
-                        span: h.span,
-                        framework: h.framework.clone(),
-                    }),
+                if let Some(svc) = service_marker(h) {
+                    rows.extend(owner.into_iter().flat_map(|ty| self.served_rows(ty, svc, &h.framework)));
+                    continue;
+                }
+                let site = owner.unwrap_or(self.file_node[i]);
+                let row = |node: NodeId, key: String| ContractRow {
+                    node,
+                    side: h.side,
+                    kind: h.kind,
+                    key,
+                    raw: h.raw.clone(),
+                    file: i as FileId,
+                    span: h.span,
+                    framework: h.framework.clone(),
+                };
+                if h.side != ContractSide::Provides || h.kind != ContractKind::Http {
+                    rows.push(row(site, h.key.clone()));
+                    continue;
+                }
+                let contexts = contexts.get_or_insert_with(|| self.mount_contexts(i as FileId, &mounts, 0));
+                for cx in contexts.iter() {
+                    let handler = h.handler.as_ref().and_then(|r| self.route_handler(i as FileId, r, cx));
+                    if let Some(target) = handler.filter(|&t| t != site) {
+                        let meta = EdgeMeta {
+                            confidence: 0.9,
+                            strategy: Strategy::Contract,
+                            evidence: Some((i as FileId, h.span)),
+                        };
+                        edges.push((site, target, EdgeKind::References, meta));
+                    }
+                    // The `/api` of an unmounted `routes/api.php` is Laravel's.
+                    let default = !mounts.contains_key(&(i as FileId)) && h.framework != "laravel";
+                    let prefix = if default { "" } else { cx.prefix.as_str() };
+                    rows.push(row(handler.unwrap_or(site), mounted_key(prefix, &h.key)));
                 }
             }
         }
         let mut seen = HashSet::new();
         rows.retain(|r| seen.insert((r.node, r.side, r.kind, r.key.clone())));
         drop_known_services(&mut rows);
-        rows
+        (rows, edges)
+    }
+
+    /// Every resolvable [`RouteMount`] of the snapshot, by mounted file.
+    fn route_mounts(&self) -> Mounts<'a> {
+        let mut out = Mounts::new();
+        let files: &'a [FileInput] = self.files;
+        for (i, f) in files.iter().enumerate() {
+            for m in f.facts.as_ref().map_or(&[][..], |facts| facts.mounts.as_slice()) {
+                if let Some(target) = self.mount_target(i as FileId, m).filter(|&t| t != i as FileId) {
+                    out.entry(target).or_default().push((i as FileId, m));
+                }
+            }
+        }
+        out
+    }
+
+    /// The file a mount names: a path import of the mounting file, or
+    /// (`from_root`) the path under the nearest directory above the
+    /// mounting file that holds it.
+    fn mount_target(&self, f: FileId, m: &RouteMount) -> Option<FileId> {
+        if !m.from_root {
+            return self.resolve_module(f, 0, &m.target);
+        }
+        let mut dir = parent_dir(&self.files[f as usize].path);
+        loop {
+            let path = dir.map_or_else(|| m.target.clone(), |d| format!("{d}/{}", m.target));
+            if let Some(id) = self.file_id(&path) {
+                return Some(id);
+            }
+            dir = parent_dir(dir?);
+        }
+    }
+
+    /// Where the routes of `f` live: one context per chain of mounts that
+    /// leads to it (prefixes and namespaces composed, outer first). A file
+    /// nothing mounts has one context with an unknown namespace, under
+    /// `/api` when it is a Laravel `routes/api.php`.
+    fn mount_contexts(&self, f: FileId, mounts: &Mounts<'a>, depth: usize) -> Vec<MountCtx> {
+        let incoming = mounts.get(&f).map_or(&[][..], |v| v.as_slice());
+        if incoming.is_empty() || depth >= MAX_MOUNT_DEPTH {
+            let path = &self.files[f as usize].path;
+            let api = self.is_php(f) && (path == "routes/api.php" || path.ends_with("/routes/api.php"));
+            return vec![MountCtx { prefix: if api { "api".into() } else { String::new() }, namespace: None }];
+        }
+        let mut out: Vec<MountCtx> = Vec::new();
+        for &(from, m) in incoming {
+            // The mounting file's own context: a route file has one even
+            // when nothing mounts it; a provider has none.
+            let facts = self.files[from as usize].facts.as_ref();
+            let routes = facts.is_some_and(|x| x.contracts.iter().any(|h| h.side == ContractSide::Provides));
+            let outer = match routes || mounts.contains_key(&from) {
+                true => self.mount_contexts(from, mounts, depth + 1),
+                false => vec![MountCtx { prefix: String::new(), namespace: Some(String::new()) }],
+            };
+            for o in outer {
+                let prefix = [o.prefix.as_str(), m.prefix.as_str()]
+                    .iter()
+                    .map(|p| p.trim_matches('/'))
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let namespace = match (o.namespace, m.namespace.as_deref()) {
+                    (_, None) | (None, _) => None,
+                    (Some(_), Some(n)) if n.starts_with('\\') => Some(n.trim_matches('\\').to_string()),
+                    (Some(a), Some(b)) => {
+                        Some([a.as_str(), b].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("\\"))
+                    }
+                };
+                let cx = MountCtx { prefix, namespace };
+                if !out.contains(&cx) && out.len() < MAX_MOUNT_CONTEXTS {
+                    out.push(cx);
+                }
+            }
+        }
+        out
+    }
+
+    /// The node of the handler a route names (PHP: `Class::method`): the
+    /// method, own or inherited; the class when it has no such method (one
+    /// from a vendor trait). A fully qualified name is looked up as is; a
+    /// relative one under the mount's namespace, or, when that is unknown,
+    /// as written and then as the only class whose name ends with it.
+    fn route_handler(&self, f: FileId, handler: &HandlerRef, cx: &MountCtx) -> Option<NodeId> {
+        if !self.is_php(f) {
+            return None;
+        }
+        let (class, method) = handler.name.rsplit_once("::")?;
+        let exact = |fqn: &str| Self::php_pick(&self.php.types, &fqn.to_lowercase(), &self.nodes);
+        let class = match (handler.relative, cx.namespace.as_deref()) {
+            (false, _) | (true, Some("")) => exact(class)?,
+            (true, Some(ns)) => exact(&format!("{ns}\\{class}"))?,
+            (true, None) => exact(class).or_else(|| self.php_class_by_suffix(class))?,
+        };
+        Some(self.find_member(class, method, Want::Call).map_or(class, |(m, _)| m))
+    }
+
+    /// The only PHP class whose fully qualified name ends with `\<name>`.
+    fn php_class_by_suffix(&self, name: &str) -> Option<NodeId> {
+        let suffix = format!("\\{}", name.to_lowercase());
+        let mut found = self.php.types.keys().filter(|k| k.ends_with(&suffix));
+        let key = found.next()?;
+        found.next().is_none().then(|| Self::php_pick(&self.php.types, key, &self.nodes)).flatten()
     }
 
     /// The rows of a type `ty` serving service `svc`: its handler-shaped
@@ -109,6 +273,15 @@ impl Resolver<'_> {
             .map(|r| self.nodes[r.node as usize].is_test || is_test_source(&self.files[r.file as usize].path))
             .collect()
     }
+}
+
+/// The HTTP key of a route under a mount prefix.
+fn mounted_key(prefix: &str, key: &str) -> String {
+    if prefix.is_empty() {
+        return key.to_string();
+    }
+    let Some((method, path)) = key.split_once(' ') else { return key.to_string() };
+    http_key(Some(method), &format!("/{prefix}{path}")).unwrap_or_else(|| key.to_string())
 }
 
 /// Drops the `*/<Method>` provider rows of a node that also provides

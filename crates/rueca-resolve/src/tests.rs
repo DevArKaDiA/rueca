@@ -1202,6 +1202,7 @@ fn hint(side: rueca_model::ContractSide, key: &str, owner: Option<u32>, a: u32, 
         span: sp(a, a + 1),
         owner,
         framework: framework.into(),
+        handler: None,
     }
 }
 

@@ -141,6 +141,7 @@
 //! | `\A\C->` + `m` | member of an instance whose class is declared (typed parameter / property, `new`, docblock) | `TypeResolved` | 0.85 |
 //! | `$this`, `self`, `static` | member of the enclosing class (strategy 2) | `TypeResolved` | 0.90 / 0.85 |
 //! | `parent` | member of a base of the enclosing class | `TypeResolved` | 0.85 |
+//! | `$this->prop` (untyped by the pack) | `prop` is a field of the enclosing class or its bases whose declaration has one class type: member of that class | `TypeResolved` | 0.85 |
 //! | anything else (`$repo`, `foo()->bar`) | unique method name (strategy 6) | `Heuristic` | 0.50 |
 //!
 //! Members are found through the parent class, used traits (listed in
@@ -148,7 +149,9 @@
 //! interfaces (for constants). A name that is not in the index is a builtin
 //! (`strlen`, `\Exception`), a miss when its first namespace segment is one
 //! the project declares, and external otherwise (vendor code is not
-//! indexed). A missing member of an *open* type — one that extends, uses or
+//! indexed). An unqualified function or constant that neither its
+//! namespace nor the global one declares (`view()`, `config()`) is
+//! external: PHP would not run otherwise. A missing member of an *open* type — one that extends, uses or
 //! implements something outside the project, a trait, or an enum — is
 //! external too (inherited from vendor code or builtin); a missing member of
 //! a closed project class (magic `__call` / `__callStatic`) falls back to
@@ -336,7 +339,11 @@
 //! `FileFacts::contracts` hints (HTTP routes, spec operations, RPC methods
 //! and the calls that use them; RFC 0006 phase 4) become the contract table
 //! `ResolvedGraph::contracts`, one row per hint on its owner's node (else
-//! the file node), and `Strategy::Contract` edges matched by canonical key
+//! the file node) — on the handler's node when the route names one in
+//! another file (`ContractHint::handler`: a Laravel controller method),
+//! with the prefix and namespace of the `FileFacts::mounts` that lead to
+//! the route file, and a `REFERENCES` edge from the declaration to the
+//! handler (`Contract`, 0.9) — and `Strategy::Contract` edges matched by canonical key
 //! (`rueca_model::contract`): consumer → code provider and consumer → spec
 //! provider (`CALLS`), code provider → spec provider (`IMPLEMENTS`), at
 //! 0.9 (exact) / 0.85 (template) / 0.7 (method wildcard), 0.5 each when
@@ -562,7 +569,10 @@ pub fn resolve(
     r.resolve_references();
     r.expand_macro_calls();
     r.env_provider_edges();
-    let contracts = r.contract_rows();
+    let (contracts, handler_edges) = r.contract_rows();
+    for (src, dst, kind, meta) in handler_edges {
+        r.add_edge(src, dst, kind, meta);
+    }
     let test_rows = r.contract_test_rows(&contracts);
     for (src, dst, kind, meta) in contracts::contract_edges(&contracts, &test_rows) {
         r.add_edge(src, dst, kind, meta);
@@ -766,6 +776,8 @@ struct Resolver<'a> {
     /// Key: (module, name, reached through `export *`, namespace).
     lookup_memo: RefCell<HashMap<LookupKey, Option<Target>>>,
     module_memo: RefCell<HashMap<(FileId, u32, String), Option<FileId>>>,
+    /// Memo of [`Resolver::php_field_type`].
+    php_field_types: RefCell<HashMap<NodeId, Option<(String, FileId)>>>,
 
     edges: BTreeMap<(NodeId, EdgeKind, NodeId), EdgeMeta>,
     stats: ResolveStats,
@@ -1230,6 +1242,7 @@ impl<'a> Resolver<'a> {
             swift: swift::SwiftTables::default(),
             lookup_memo: RefCell::new(HashMap::new()),
             module_memo: RefCell::new(HashMap::new()),
+            php_field_types: RefCell::new(HashMap::new()),
             edges: BTreeMap::new(),
             stats: ResolveStats::default(),
         };
@@ -2130,8 +2143,66 @@ impl<'a> Resolver<'a> {
         if let Some(class) = receiver.strip_prefix('\\') {
             return self.php_class_member(f, item, class);
         }
+        // `$this->prop` the pack could not type: a property declared in a
+        // base class.
+        if let Some(outcome) = self.php_inherited_property(f, item, scope, receiver) {
+            return outcome;
+        }
         // Unknown receiver (`$repo`, `foo()->bar`, `class@anonymous`).
         self.unique_name(f, item.kind, item.name, true)
+    }
+
+    /// A member of `$this->prop` when `prop` is a field of the enclosing
+    /// class or its bases with one declared class type (`TypeResolved`
+    /// 0.85); a type outside the project is external. `None` when the
+    /// receiver is not such a property.
+    fn php_inherited_property(
+        &self,
+        f: FileId,
+        item: &RefItem<'_>,
+        scope: Option<LocalDefId>,
+        receiver: &str,
+    ) -> Option<Outcome> {
+        let prop = receiver.strip_prefix("$this->").filter(|p| is_ident(p))?;
+        let class = self.enclosing_type(f, scope)?;
+        let (field, _) = self.find_member(class, &format!("${prop}"), Want::Value)?;
+        let (ty, file) = self.php_field_type(field)?;
+        let Some((c, _)) = self.php_class(file, &ty) else {
+            return (!self.php_in_project(&ty)).then_some(Outcome::External);
+        };
+        Some(match self.find_member(c, item.name, Want::of(item.kind)) {
+            Some((n, _)) => Outcome::Hit(n, Strategy::TypeResolved, 0.85),
+            None => self.php_member_miss(Some(c), || self.unique_name(f, item.kind, item.name, true)),
+        })
+    }
+
+    /// The class a PHP field declares (fully qualified) and the field's
+    /// file: the one `Type` reference inside the field's declaration. A
+    /// union, a builtin or no type gives `None`.
+    fn php_field_type(&self, field: NodeId) -> Option<(String, FileId)> {
+        if let Some(known) = self.php_field_types.borrow().get(&field) {
+            return known.clone();
+        }
+        let ty = self.php_declared_field_type(field);
+        self.php_field_types.borrow_mut().insert(field, ty.clone());
+        ty
+    }
+
+    fn php_declared_field_type(&self, field: NodeId) -> Option<(String, FileId)> {
+        let node = &self.nodes[field as usize];
+        let (file, span) = (node.file?, node.span?);
+        if node.label != Label::Field {
+            return None;
+        }
+        let refs = &self.files[file as usize].facts.as_ref()?.references;
+        let mut types = refs.iter().filter(|r| r.kind == RefKind::Type && span.contains(&r.span));
+        let ty = types.next()?;
+        if types.next().is_some() {
+            return None;
+        }
+        let ns = ty.receiver.as_deref()?.strip_prefix('\\')?.strip_suffix('\\').unwrap_or_default();
+        let fqn = if ns.is_empty() { ty.name.clone() } else { format!("{ns}\\{}", ty.name) };
+        Some((fqn, file))
     }
 
     /// A PHP name without receiver: local scope, the file, unique name.
@@ -2183,7 +2254,11 @@ impl<'a> Resolver<'a> {
         {
             return Outcome::Hit(n, Strategy::ImportResolved, 0.8);
         }
-        if self.packs[f as usize].is_some_and(|p| p.is_builtin(name)) || self.php_in_project(&fqn) {
+        let builtin = self.packs[f as usize].is_some_and(|p| p.is_builtin(name));
+        // An unqualified function or constant that neither its namespace
+        // nor the global one declares in the project comes from outside it
+        // (`view()`, `config()`: vendor helpers).
+        if builtin || (exact && self.php_in_project(&fqn)) {
             return Outcome::Miss;
         }
         Outcome::External
@@ -2954,19 +3029,21 @@ impl<'a> Resolver<'a> {
                 item.span.start_line + 1
             );
         }
-        tracing::trace!(
-            kind = ?item.kind,
-            receiver = item.receiver.unwrap_or("-"),
-            name = item.name,
-            path = %self.files[f as usize].path,
-            "unresolved"
-        );
         // PHP reports builtins with a namespace qualifier (`App\`, `\`).
         let unqualified = match item.receiver {
             None => true,
             Some(r) => self.is_php(f) && r.ends_with('\\'),
         };
-        if unqualified && self.packs[f as usize].is_some_and(|p| p.is_builtin(item.name)) {
+        let builtin = unqualified && self.packs[f as usize].is_some_and(|p| p.is_builtin(item.name));
+        tracing::trace!(
+            kind = ?item.kind,
+            receiver = item.receiver.unwrap_or("-"),
+            name = item.name,
+            path = %self.files[f as usize].path,
+            builtin,
+            "unresolved"
+        );
+        if builtin {
             self.stats.references_builtin += 1;
         }
     }

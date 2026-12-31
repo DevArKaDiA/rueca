@@ -204,6 +204,7 @@ impl<'t, 's> Ctx<'t, 's> {
             span: span_of(node),
             owner,
             framework: framework.to_string(),
+            handler: None,
         });
     }
 

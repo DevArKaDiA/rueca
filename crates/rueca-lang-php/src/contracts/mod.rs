@@ -2,16 +2,17 @@
 //! `rueca_model::contract`). One pass over the syntax tree after the
 //! definitions are known, so every hint can name its owner definition.
 //!
-//! - **HTTP providers** (`routes.rs`): Laravel `Route::get('/x', …)`
-//!   (`post`, `put`, `patch`, `delete`, `options`, `any` = `*`,
-//!   `match([…], …)`, `resource` / `apiResource` expanded), chained
-//!   (`Route::middleware('a')->get(…)`), composed with the
-//!   `Route::prefix('/api')->group(…)` / `Route::group(['prefix' => …], …)`
-//!   closures around it; Symfony `#[Route('/x', methods: […])]` on methods,
+//! - **HTTP providers**: Laravel routes (`laravel.rs`: `Route::get('/x',
+//!   …)` and its siblings, chained, `resource` / `apiResource` expanded,
+//!   composed with the groups around them, each with the handler it names
+//!   — `'Controller@method'`, `[Controller::class, 'method']`, an
+//!   invokable class, a resource action — as
+//!   [`ContractHint::handler`], and the route files a file mounts as
+//!   [`RouteMount`]s); Symfony `#[Route('/x', methods: […])]` on methods,
 //!   composed with the class's `#[Route('/prefix')]` (no `methods` = `*`);
-//!   Slim / Lumen `$app->get('/x', handler)` on `$app` / `$router`.
-//!   Owner: the method for attributes; else the enclosing definition, else
-//!   the file (a Laravel route file).
+//!   Slim / Lumen `$app->get('/x', handler)` on `$app` / `$router`
+//!   (`routes.rs`). Owner: the method for attributes; else the enclosing
+//!   definition, else the file (a Laravel route file).
 //! - **HTTP consumers** (`clients.rs`): Guzzle-style `$client->get('/x')`,
 //!   `->request('POST', '/x')` (`*Async` too), Laravel `Http::get('…')` and
 //!   chains rooted at `Http::`, `curl_setopt($ch, CURLOPT_URL, '…')`
@@ -21,6 +22,7 @@
 //!   function. Owner: the enclosing definition.
 
 mod clients;
+mod laravel;
 mod render;
 mod routes;
 
@@ -29,10 +31,16 @@ use std::collections::HashMap;
 use rueca_extract::tree_sitter::Node;
 use rueca_extract::{span_of, text_of};
 use rueca_model::contract::truncate_raw;
-use rueca_model::{ContractHint, ContractKind, ContractSide, Definition, Label, LocalDefId};
+use rueca_model::{ContractHint, ContractKind, ContractSide, Definition, Label, LocalDefId, RouteMount};
 
-/// Contract hints of a parsed file; `defs` are the file's definitions.
-pub(crate) fn extract(root: Node<'_>, src: &[u8], defs: &[Definition], max_depth: usize) -> Vec<ContractHint> {
+/// Contract hints of a parsed file and the route files it mounts; `defs`
+/// are the file's definitions.
+pub(crate) fn extract(
+    root: Node<'_>,
+    src: &[u8],
+    defs: &[Definition],
+    max_depth: usize,
+) -> (Vec<ContractHint>, Vec<RouteMount>) {
     let mut cx = Ctx::new(root, src, defs, max_depth);
     let mut stack = vec![(root, 0usize)];
     while let Some((node, depth)) = stack.pop() {
@@ -44,7 +52,8 @@ pub(crate) fn extract(root: Node<'_>, src: &[u8], defs: &[Definition], max_depth
         stack.extend(node.named_children(&mut c).map(|ch| (ch, depth + 1)));
     }
     cx.hints.sort_by_key(|h| h.span.start_byte);
-    cx.hints
+    cx.finish_mounts();
+    (cx.hints, cx.mounts)
 }
 
 /// What the file says about names, plus the hints found so far.
@@ -57,11 +66,26 @@ pub(super) struct Ctx<'t, 's> {
     /// Single-assignment tables of functions, by function node id.
     assigned: HashMap<usize, HashMap<String, Option<Node<'t>>>>,
     hints: Vec<ContractHint>,
+    /// The file's first namespace (empty = global).
+    namespace: String,
+    mounts: Vec<RouteMount>,
+    /// Top-level `require`s of static paths: mounts of a route file.
+    top_includes: Vec<RouteMount>,
 }
 
 impl<'t, 's> Ctx<'t, 's> {
     fn new(root: Node<'t>, src: &'s [u8], defs: &'s [Definition], max_depth: usize) -> Self {
-        let mut cx = Ctx { src, defs, max_depth, uses: HashMap::new(), assigned: HashMap::new(), hints: Vec::new() };
+        let mut cx = Ctx {
+            src,
+            defs,
+            max_depth,
+            uses: HashMap::new(),
+            assigned: HashMap::new(),
+            hints: Vec::new(),
+            namespace: String::new(),
+            mounts: Vec::new(),
+            top_includes: Vec::new(),
+        };
         cx.scan_uses(root);
         cx
     }
@@ -70,6 +94,12 @@ impl<'t, 's> Ctx<'t, 's> {
     fn scan_uses(&mut self, root: Node<'t>) {
         let mut stack = vec![(root, 0usize)];
         while let Some((n, depth)) = stack.pop() {
+            if n.kind() == "namespace_definition"
+                && self.namespace.is_empty()
+                && let Some(name) = n.child_by_field_name("name")
+            {
+                self.namespace = self.text(name);
+            }
             match n.kind() {
                 "namespace_use_clause" => self.scan_use_clause(n),
                 "program" | "namespace_definition" | "compound_statement" | "namespace_use_declaration"
@@ -96,8 +126,22 @@ impl<'t, 's> Ctx<'t, 's> {
         self.uses.insert(local, fqn);
     }
 
+    /// The top-level `require`s of a file that declares Laravel routes
+    /// are mounts too (`require __DIR__.'/auth.php';` in `routes/web.php`).
+    fn finish_mounts(&mut self) {
+        let routes = self.hints.iter().any(|h| h.framework == "laravel" && h.side == ContractSide::Provides);
+        let includes = std::mem::take(&mut self.top_includes);
+        if routes {
+            self.mounts.extend(includes);
+        }
+        self.mounts.sort_by_key(|m| m.span.start_byte);
+    }
+
     fn visit(&mut self, node: Node<'t>) {
         match node.kind() {
+            "include_expression" | "include_once_expression" | "require_expression" | "require_once_expression" => {
+                laravel::include(self, node)
+            }
             "scoped_call_expression" | "member_call_expression" | "nullsafe_member_call_expression" => {
                 if !routes::route_call(self, node) {
                     clients::http_call(self, node);
@@ -129,6 +173,16 @@ impl<'t, 's> Ctx<'t, 's> {
         }
     }
 
+    /// The fully qualified name of a class named in the file: through its
+    /// `use`s, else in its namespace.
+    fn declared_fqn(&self, name: &str) -> String {
+        let first = name.split('\\').next().unwrap_or(name);
+        if name.starts_with('\\') || self.uses.contains_key(first) || self.namespace.is_empty() {
+            return self.class_fqn(name);
+        }
+        format!("{}\\{name}", self.namespace)
+    }
+
     /// Records a hint whose evidence is `node` (its text, one line).
     fn push(
         &mut self,
@@ -148,6 +202,7 @@ impl<'t, 's> Ctx<'t, 's> {
             span: span_of(node),
             owner,
             framework: framework.to_string(),
+            handler: None,
         });
     }
 
