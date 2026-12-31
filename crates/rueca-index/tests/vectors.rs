@@ -227,6 +227,15 @@ fn cache_is_shared_across_refs() {
     // An unchanged ref with vectors is not indexed again.
     let again = index_ref_with_embedder(&ref_opts(&root, &store, "copy", embed(None)), &loader).unwrap();
     assert!(again.unchanged);
+
+    // ... unless another model is asked for: the ref switches like any
+    // snapshot, serving its old vectors until the new ones are complete.
+    let other = Hashing::new(48);
+    let switched = index_ref_with_embedder(&ref_opts(&root, &store, "copy", embed(None)), &other).unwrap();
+    assert!(!switched.unchanged);
+    let v = switched.index.vectors.unwrap();
+    assert_eq!((v.embedded, v.kept, v.publications, v.serving.as_deref()), (6, 6, 2, Some("hashing")));
+    assert!(index_ref_with_embedder(&ref_opts(&root, &store, "copy", embed(None)), &other).unwrap().unchanged);
 }
 
 /// `cargo test -p rueca-index --test vectors -- --ignored --nocapture`:
@@ -293,6 +302,8 @@ enum Fault {
 /// `at`-th call (1-based), across loads.
 struct Flaky {
     dims: usize,
+    /// Preset name; two models of a test differ by width and by name.
+    name: &'static str,
     calls: Arc<AtomicUsize>,
     texts: Arc<AtomicUsize>,
     fault: Option<(usize, Fault)>,
@@ -301,7 +312,16 @@ struct Flaky {
 
 impl Flaky {
     fn new(fault: Option<(usize, Fault)>) -> Flaky {
-        Flaky { dims: 64, calls: Arc::default(), texts: Arc::default(), fault, interrupt: Arc::default() }
+        Flaky::model(64, "hashing", fault)
+    }
+
+    /// Another model: `dims` gives it its own embed key.
+    fn model(dims: usize, name: &'static str, fault: Option<(usize, Fault)>) -> Flaky {
+        Flaky { dims, name, calls: Arc::default(), texts: Arc::default(), fault, interrupt: Arc::default() }
+    }
+
+    fn hashing(&self, cfg: &EmbedConfig) -> HashingEmbedder {
+        HashingEmbedder::new(self.dims, TEXT_BUILDER_VERSION, cfg.max_tokens).named(self.name)
     }
 
     fn texts(&self) -> usize {
@@ -345,14 +365,14 @@ impl Embedder for FlakyEmbedder {
 
 impl EmbedderLoader for Flaky {
     fn describe(&self, cfg: &EmbedConfig) -> anyhow::Result<ModelMeta> {
-        Ok(HashingEmbedder::new(self.dims, TEXT_BUILDER_VERSION, cfg.max_tokens).meta().clone())
+        Ok(self.hashing(cfg).meta().clone())
     }
     fn check(&self, _: &EmbedConfig) -> anyhow::Result<()> {
         Ok(())
     }
     fn load(&self, cfg: &EmbedConfig) -> anyhow::Result<Box<dyn Embedder>> {
         Ok(Box::new(FlakyEmbedder {
-            inner: HashingEmbedder::new(self.dims, TEXT_BUILDER_VERSION, cfg.max_tokens),
+            inner: self.hashing(cfg),
             calls: self.calls.clone(),
             texts: self.texts.clone(),
             fault: self.fault,
@@ -543,4 +563,311 @@ fn a_change_keeps_the_existing_vectors_published() {
     assert!(r.vectors.is_none());
     assert_eq!(registered_vectors(&store), Some((200, 1)));
     assert_eq!(record(&store, &root).state.as_str(), "failed");
+}
+
+// ---------------------------------------------------------------------------
+// Switching models (RFC 0007 §18.5)
+// ---------------------------------------------------------------------------
+
+/// Preset, vectors and missing symbols of a registered segment.
+type Served = (String, usize, usize);
+
+/// What the registered segment serves: its preset, vectors and missing
+/// symbols. Checks on the way that it holds **one** model: every vector key
+/// is in the cache directory its `vectors.meta` names and in no other.
+fn serving(store: &Path) -> Option<Served> {
+    let s = Store::open(store).unwrap();
+    let e = s.entries().unwrap().into_iter().next()?;
+    let seg = s.open_segment(&e.segment_id).unwrap();
+    let v = seg.vectors().unwrap()?;
+    let keys: Vec<[u8; 32]> = (0..v.len()).map(|row| v.key(row)).collect();
+    let root = rueca_segment::vcache::vector_root(store);
+    for dir in fs::read_dir(&root).unwrap() {
+        let name = dir.unwrap().file_name().to_string_lossy().into_owned();
+        let cache = rueca_segment::vcache::VectorCache::open(&root, &name).unwrap().expect("a cache directory");
+        let index = cache.index().unwrap();
+        let found = keys.iter().filter(|k| index.get(k).is_some()).count();
+        if name == v.meta().embed_key {
+            assert_eq!(found, keys.len(), "every vector of the segment is its own model's");
+            assert_eq!(cache.dims(), v.meta().max_dims);
+        } else {
+            assert_eq!(found, 0, "a segment of `{}` holds vectors of another model", v.meta().preset);
+        }
+    }
+    Some((v.meta().preset.clone(), v.len(), v.missing().len()))
+}
+
+/// A progress sink that checks the registered segment after every batch
+/// and records what it served.
+fn watch(store: &Path) -> (rueca_index::ProgressSink, Arc<Mutex<Vec<Served>>>) {
+    let seen: Arc<Mutex<Vec<Served>>> = Arc::default();
+    let (store, log) = (store.to_path_buf(), seen.clone());
+    let sink: rueca_index::ProgressSink = Arc::new(move |_: &EmbedProgress| {
+        if let Some(s) = serving(&store) {
+            log.lock().unwrap().push(s);
+        }
+    });
+    (sink, seen)
+}
+
+fn with(name: &str, sink: Option<rueca_index::ProgressSink>) -> EmbedConfig {
+    let mut cfg = EmbedConfig { preset: name.into(), ..EmbedConfig::default() };
+    cfg.hooks.progress = sink;
+    cfg
+}
+
+/// A preset change keeps answers on the old model until the new one is
+/// complete; an interrupted switch resumes; no segment ever holds two
+/// model keys (checked after every batch by [`serving`]).
+#[test]
+fn a_model_switch_serves_the_old_vectors_until_the_flip() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let (root, store) = (base.join("big"), base.join("store"));
+    big_repo(&root, 7);
+
+    // The snapshot is embedded with the first model.
+    let old = Flaky::model(64, "old-model", None);
+    let cold = index_worktree_with_embedder(&opts(&root, &store, Some(with("old-model", None))), &[], &old).unwrap();
+    assert_eq!(cold.vectors.unwrap().embedded, 700);
+    assert_eq!(serving(&store), Some(("old-model".into(), 700, 0)));
+
+    // The deployer picks another model, and a file changed meanwhile: 100
+    // symbols the old model never embedded. The switch is interrupted
+    // during its second batch.
+    let body: String = (0..100).map(|i| format!("def fresh_{i}(request):\n    return {i}\n\n")).collect();
+    write(&root, "pkg/mod_0.py", &body);
+    let new = Flaky::model(48, "new-model", Some((2, Fault::Interrupt)));
+    let (sink, seen) = watch(&store);
+    let mut cfg = with("new-model", Some(sink));
+    cfg.hooks.interrupt = Some(new.interrupt.clone());
+    let err = index_worktree_with_embedder(&opts(&root, &store, Some(cfg)), &[], &new).unwrap_err();
+    assert!(err.downcast_ref::<Interrupted>().is_some(), "{err:#}");
+    assert!(format!("{err:#}").contains("the segment with the previous model's vectors is published"), "{err:#}");
+    // Nothing was spent on the old model, and it is what queries get: its
+    // 600 vectors of the symbols that still exist, the 100 new ones listed.
+    assert_eq!((old.texts(), new.texts()), (700, 512));
+    assert_eq!(serving(&store), Some(("old-model".into(), 600, 100)));
+    assert!(seen.lock().unwrap().iter().all(|s| *s == ("old-model".to_string(), 600, 100)));
+    let p = record(&store, &root);
+    assert_eq!((p.state.as_str(), p.preset.as_str(), p.units.embedded), ("interrupted", "new-model", 512));
+    let s = p.serving.expect("the record names the model still served");
+    assert_eq!((s.preset.as_str(), s.units), ("old-model", 600));
+    assert_ne!(p.embed_key, s.embed_key);
+
+    // The same command resumes: only the 188 missing texts, then the flip.
+    let new = Flaky::model(48, "new-model", None);
+    let (sink, seen) = watch(&store);
+    let done = index_worktree_with_embedder(&opts(&root, &store, Some(with("new-model", Some(sink)))), &[], &new)
+        .unwrap()
+        .vectors
+        .unwrap();
+    assert_eq!(new.texts(), 188);
+    assert_eq!((done.cached, done.embedded, done.publications, done.kept), (512, 188, 2, 600));
+    assert_eq!((done.serving.as_deref(), done.held), (Some("old-model"), false));
+    // Until the last batch the old model answered; then the new one, whole.
+    assert!(seen.lock().unwrap().iter().all(|s| s.0 == "old-model"));
+    assert_eq!(serving(&store), Some(("new-model".into(), 700, 0)));
+    let p = record(&store, &root);
+    assert_eq!((p.state.as_str(), p.serving), ("done", None));
+
+    // Switching back costs nothing while the old vectors are in the cache:
+    // only the 100 symbols the old model never saw.
+    let back = Flaky::model(64, "old-model", None);
+    let r = index_worktree_with_embedder(&opts(&root, &store, Some(with("old-model", None))), &[], &back)
+        .unwrap()
+        .vectors
+        .unwrap();
+    assert_eq!((back.texts(), r.cached, r.kept, r.serving.as_deref()), (100, 600, 700, Some("new-model")));
+    assert_eq!(serving(&store), Some(("old-model".into(), 700, 0)));
+}
+
+/// A switch coverage below 1 publishes the new model's vectors as soon as
+/// that share exists, for a switch and for a cold index, and again when
+/// they are complete.
+#[test]
+fn a_switch_coverage_below_one_flips_early() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let (root, store) = (base.join("big"), base.join("store"));
+    big_repo(&root, 7);
+    let half = |name: &str, sink| EmbedConfig { switch_coverage: 0.5, ..with(name, sink) };
+
+    // Cold: lexical, then partly covered at ≥ 50% (two batches: 512 of
+    // 700), then complete.
+    let old = Flaky::model(64, "old-model", None);
+    let (sink, seen) = watch(&store);
+    let cold = index_worktree_with_embedder(&opts(&root, &store, Some(half("old-model", Some(sink)))), &[], &old)
+        .unwrap()
+        .vectors
+        .unwrap();
+    assert_eq!((cold.embedded, cold.publications, cold.kept), (700, 3, 0));
+    // (Seen when the record drops what it served, and after the last batch.)
+    assert_eq!(*seen.lock().unwrap(), vec![("old-model".to_string(), 512, 188); 2]);
+    assert_eq!(serving(&store), Some(("old-model".into(), 700, 0)));
+
+    // A switch: the old model until 50% of the new one exists.
+    let new = Flaky::model(48, "new-model", None);
+    let (sink, seen) = watch(&store);
+    let r = index_worktree_with_embedder(&opts(&root, &store, Some(half("new-model", Some(sink)))), &[], &new)
+        .unwrap()
+        .vectors
+        .unwrap();
+    assert_eq!((r.embedded, r.publications, r.kept, r.serving.as_deref()), (700, 3, 700, Some("old-model")));
+    let (old_model, new_model) = (("old-model".to_string(), 700, 0), ("new-model".to_string(), 512, 188));
+    // Seen at the start, after two batches, at the flip and after the last.
+    let mut seen = seen.lock().unwrap().clone();
+    seen.dedup();
+    assert_eq!(seen, vec![old_model, new_model]);
+
+    // A run that resumes above the threshold publishes what it has first.
+    let third = Flaky::model(32, "third-model", Some((3, Fault::Fail)));
+    let err = index_worktree_with_embedder(&opts(&root, &store, Some(half("third-model", None))), &[], &third);
+    assert!(err.is_err());
+    assert_eq!(serving(&store), Some(("third-model".into(), 512, 188)));
+    let third = Flaky::model(32, "third-model", None);
+    let r = index_worktree_with_embedder(&opts(&root, &store, Some(half("third-model", None))), &[], &third)
+        .unwrap()
+        .vectors
+        .unwrap();
+    assert_eq!((r.cached, r.embedded, r.publications, r.kept), (512, 188, 2, 512));
+
+    // An out-of-range value is refused before anything is published.
+    let bad = EmbedConfig { switch_coverage: 1.5, ..with("old-model", None) };
+    let err = index_worktree_with_embedder(&opts(&root, &store, Some(bad)), &[], &old).unwrap_err();
+    assert!(format!("{err:#}").contains("the switch coverage (1.5) is outside 0..=1"), "{err:#}");
+}
+
+/// A held flip embeds the new model into the cache and keeps publishing
+/// the old one: the caller (an organization) republishes later, at no
+/// embedding cost.
+#[test]
+fn a_held_flip_embeds_without_publishing() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let (root, store) = (base.join("big"), base.join("store"));
+    big_repo(&root, 3);
+    let old = Flaky::model(64, "old-model", None);
+    index_worktree_with_embedder(&opts(&root, &store, Some(with("old-model", None))), &[], &old).unwrap();
+
+    let hold = |name: &str| EmbedConfig { flip: rueca_index::Flip::Hold, ..with(name, None) };
+    let new = Flaky::model(48, "new-model", None);
+    let r = index_worktree_with_embedder(&opts(&root, &store, Some(hold("new-model"))), &[], &new)
+        .unwrap()
+        .vectors
+        .unwrap();
+    assert_eq!((r.embedded, r.publications, r.held, r.serving.as_deref()), (300, 1, true, Some("old-model")));
+    assert_eq!(serving(&store), Some(("old-model".into(), 300, 0)));
+    let p = record(&store, &root);
+    assert_eq!((p.state.as_str(), p.serving.map(|s| s.preset)), ("done", Some("old-model".to_string())));
+
+    // Held again with everything cached: nothing embedded, still the old one.
+    let again = Flaky::model(48, "new-model", None);
+    let r = index_worktree_with_embedder(&opts(&root, &store, Some(hold("new-model"))), &[], &again)
+        .unwrap()
+        .vectors
+        .unwrap();
+    assert_eq!((again.texts(), r.held, r.publications), (0, true, 1));
+    assert_eq!(serving(&store), Some(("old-model".into(), 300, 0)));
+
+    // The flip itself: one publication, no model load.
+    let flip = Flaky::model(48, "new-model", None);
+    let r = index_worktree_with_embedder(&opts(&root, &store, Some(with("new-model", None))), &[], &flip)
+        .unwrap()
+        .vectors
+        .unwrap();
+    assert_eq!((flip.texts(), r.cached, r.publications, r.held), (0, 300, 1, false));
+    assert_eq!(serving(&store), Some(("new-model".into(), 300, 0)));
+    assert_eq!(record(&store, &root).serving, None);
+
+    // A snapshot that already serves the model is never held back.
+    write(&root, "pkg/extra.py", "def one_more(request):\n    return 1\n");
+    let same = Flaky::model(48, "new-model", None);
+    let r = index_worktree_with_embedder(&opts(&root, &store, Some(hold("new-model"))), &[], &same)
+        .unwrap()
+        .vectors
+        .unwrap();
+    assert_eq!((r.embedded, r.held, r.publications), (1, false, 2));
+    assert_eq!(serving(&store), Some(("new-model".into(), 301, 0)));
+}
+
+/// When the old model's cache directory is gone (`rueca vectors gc`), a
+/// switch has nothing to carry over: the snapshot is lexical until the
+/// new model is complete.
+#[test]
+fn a_switch_without_the_old_cache_is_lexical_until_the_flip() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let (root, store) = (base.join("big"), base.join("store"));
+    big_repo(&root, 3);
+    let old = Flaky::model(64, "old-model", None);
+    let cold = index_worktree_with_embedder(&opts(&root, &store, Some(with("old-model", None))), &[], &old).unwrap();
+    fs::remove_dir_all(cold.vectors.unwrap().cache_dir).unwrap();
+
+    let new = Flaky::model(48, "new-model", Some((1, Fault::Fail)));
+    let err = index_worktree_with_embedder(&opts(&root, &store, Some(with("new-model", None))), &[], &new).unwrap_err();
+    assert!(format!("{err:#}").contains("the lexical segment is published"), "{err:#}");
+    assert_eq!(registered_vectors(&store), None);
+    let new = Flaky::model(48, "new-model", None);
+    let r = index_worktree_with_embedder(&opts(&root, &store, Some(with("new-model", None))), &[], &new)
+        .unwrap()
+        .vectors
+        .unwrap();
+    assert_eq!((r.embedded, r.kept, r.serving), (300, 0, None));
+}
+
+/// `rueca vectors gc` (RFC 0007 §18.5, rule 6): a cache directory is kept
+/// while a segment or a progress record names it, and for the grace
+/// period after its last write.
+#[test]
+fn gc_deletes_only_unreferenced_directories_past_the_grace() {
+    use rueca_index::vectors::gc::{GcAction, GcOptions, gc};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let (root, store) = (base.join("big"), base.join("store"));
+    big_repo(&root, 3);
+    let now = GcOptions { grace: Duration::ZERO, ..GcOptions::default() };
+    let actions = |opts: &GcOptions| -> Vec<(Option<String>, GcAction)> {
+        gc(&store, opts).unwrap().dirs.into_iter().map(|d| (d.preset, d.action)).collect()
+    };
+    // Nothing indexed, nothing to do.
+    assert!(gc(&store, &now).unwrap().dirs.is_empty());
+
+    let old = Flaky::model(64, "old-model", None);
+    index_worktree_with_embedder(&opts(&root, &store, Some(with("old-model", None))), &[], &old).unwrap();
+    assert_eq!(actions(&now), [(Some("old-model".to_string()), GcAction::Referenced)]);
+
+    // A switch that stops half-way: the segment serves the old model, and
+    // the progress record keeps the new one's directory, which no segment
+    // names yet.
+    let new = Flaky::model(48, "new-model", Some((2, Fault::Fail)));
+    assert!(index_worktree_with_embedder(&opts(&root, &store, Some(with("new-model", None))), &[], &new).is_err());
+    let mut during = actions(&now);
+    during.sort();
+    assert_eq!(
+        during,
+        [(Some("new-model".to_string()), GcAction::Referenced), (Some("old-model".to_string()), GcAction::Referenced)]
+    );
+
+    // After the flip the old directory is unreferenced: kept for the
+    // grace period, reported by a dry run, then deleted.
+    let new = Flaky::model(48, "new-model", None);
+    index_worktree_with_embedder(&opts(&root, &store, Some(with("new-model", None))), &[], &new).unwrap();
+    let mut default = actions(&GcOptions::default());
+    default.sort();
+    assert_eq!(default, [(None, GcAction::WithinGrace), (Some("new-model".to_string()), GcAction::Referenced)]);
+    let dry = gc(&store, &GcOptions { dry_run: true, ..now.clone() }).unwrap();
+    assert!(dry.freed_bytes > 0 && dry.dirs.iter().any(|d| d.action == GcAction::Removed));
+    assert_eq!(fs::read_dir(store.join("vectors")).unwrap().count(), 2, "a dry run deletes nothing");
+    let done = gc(&store, &now).unwrap();
+    assert_eq!(done.freed_bytes, dry.freed_bytes);
+    assert_eq!(fs::read_dir(store.join("vectors")).unwrap().count(), 1);
+    assert_eq!(serving(&store), Some(("new-model".into(), 300, 0)));
+    // A key that names nothing is an error; one that is in use is kept.
+    assert!(gc(&store, &GcOptions { keys: vec!["zz".into()], ..now.clone() }).is_err());
+    let key = fs::read_dir(store.join("vectors")).unwrap().next().unwrap().unwrap().file_name();
+    let named = GcOptions { keys: vec![key.to_string_lossy()[..8].to_string()], ..now.clone() };
+    assert_eq!(actions(&named), [(Some("new-model".to_string()), GcAction::Referenced)]);
 }

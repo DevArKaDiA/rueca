@@ -154,6 +154,7 @@ fn packages_resolve_across_repositories() {
         budget: Default::default(),
         threads: Some(2),
         only: None,
+        embed: None,
     };
     let r = index_org(&opts).unwrap();
     assert!(r.update.link_errors.is_empty(), "{:?}", r.update.link_errors);
@@ -327,6 +328,7 @@ fn ref_link_sets_and_remapped_edges() {
         budget: Default::default(),
         threads: Some(2),
         only: None,
+        embed: None,
     };
     let r = index_org(&opts).unwrap();
     assert!(r.ref_errors.is_empty() && r.update.link_errors.is_empty(), "{:?}", r.update);
@@ -404,6 +406,7 @@ fn the_linker_reads_fallback_facts_and_caches_what_it_extracts() {
         budget: Default::default(),
         threads: Some(2),
         only: None,
+        embed: None,
     };
     index_org(&opts).unwrap();
     let before = link_edges(&store);

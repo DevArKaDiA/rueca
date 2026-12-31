@@ -128,6 +128,26 @@ pub struct EmbedProgress {
     /// Why it failed (`state` = `failed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Embed key of the model being embedded: its directory in the store
+    /// vector cache, which `rueca vectors gc` keeps while this record
+    /// names it. Empty in records written before model switching.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub embed_key: String,
+    /// The model the published snapshot serves while this one is being
+    /// embedded (a model switch, RFC 0007 §18.5); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving: Option<Serving>,
+}
+
+/// The model a snapshot keeps answering with during a model switch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Serving {
+    /// Its preset.
+    pub preset: String,
+    /// Its embed key.
+    pub embed_key: String,
+    /// Symbols of the snapshot it has a vector for.
+    pub units: u64,
 }
 
 impl EmbedProgress {
@@ -255,6 +275,8 @@ mod tests {
             updated_at: 2000,
             pid: 4242,
             error: None,
+            embed_key: String::new(),
+            serving: None,
         }
     }
 

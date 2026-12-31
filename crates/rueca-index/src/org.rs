@@ -50,7 +50,7 @@ use tracing::{info, warn};
 
 use crate::link::PackageLinker;
 use crate::refs::{self, RefIndexOptions, RefIndexReport, RefRemoval};
-use crate::{IndexOptions, IndexReport, index_worktree, normalize_remote};
+use crate::{IndexOptions, IndexReport, index_worktree_with_embedder, normalize_remote};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -233,6 +233,13 @@ pub struct OrgIndexOptions {
     /// organization; members never indexed are left out of the generation
     /// until they are.
     pub only: Option<PathBuf>,
+    /// Embed the members' default snapshots (RFC 0007 §18.5, rule 7);
+    /// `None` leaves vectors alone. Ref snapshots stay lexical. A model
+    /// the organization does not serve yet is embedded for every member
+    /// first and published for all of them afterwards, in the same
+    /// organization generation: [`OrgIndexReport::held`] names what kept
+    /// the flip back.
+    pub embed: Option<crate::EmbedConfig>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -246,6 +253,12 @@ pub struct OrgIndexReport {
     /// Refs that could not be synced (`repo@ref: error`); their previous
     /// snapshot, if any, stays in the organization.
     pub ref_errors: Vec<String>,
+    /// Members whose vectors of the configured model are complete in the
+    /// cache and not published, because another member still serves a
+    /// different model (`repo: reason`). Empty when the organization
+    /// flipped, or had nothing to flip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<String>,
     /// The organization layer update.
     pub update: OrgUpdate,
     /// Wall-clock milliseconds of the repository indexing, of the ref
@@ -287,25 +300,52 @@ fn member_named(r: &OrgRepoConfig, name: &str) -> bool {
 /// Indexes the members of an organization (all, or [`OrgIndexOptions::only`]),
 /// syncs their refs and updates the organization layer.
 pub fn index_org(opts: &OrgIndexOptions) -> anyhow::Result<OrgIndexReport> {
+    index_org_with_embedder(opts, &crate::PresetLoader { store: opts.store.clone() })
+}
+
+/// [`index_org`] with the embedder of the vectors pass supplied by `loader`
+/// (see [`crate::index_worktree_with_embedder`]).
+///
+/// With [`OrgIndexOptions::embed`] the members flip to a new model
+/// together (RFC 0007 §18.5, rule 7):
+///
+/// 1. every member is indexed with the flip held ([`crate::Flip::Hold`]):
+///    the model's vectors go to the store cache, and the member keeps
+///    publishing what it served;
+/// 2. when no member of the organization would be left on another model,
+///    the held members are republished with the new vectors, which costs
+///    no embedding;
+/// 3. the organization layer is updated once, so one generation replaces
+///    every member's segment.
+///
+/// An interruption or a failure in step 1 stops before any flip; running
+/// the command again resumes.
+pub fn index_org_with_embedder(
+    opts: &OrgIndexOptions,
+    loader: &dyn crate::EmbedderLoader,
+) -> anyhow::Result<OrgIndexReport> {
     let started = Instant::now();
     let cfg = &opts.config;
     let targets = targets(cfg, &opts.store, opts.only.as_deref())?;
+    let member_options = |r: &OrgRepoConfig, root: &Path, flip: crate::Flip| IndexOptions {
+        root: root.to_path_buf(),
+        store: opts.store.clone(),
+        repo: r.id.clone(),
+        budget: opts.budget.clone(),
+        threads: opts.threads,
+        embed: opts.embed.clone().map(|e| crate::EmbedConfig { flip, ..e }),
+        ..IndexOptions::default()
+    };
     let mut indexed = Vec::new();
     for (r, root) in &targets {
         if let RepoSource::Url(u) = &r.source {
             sync_clone(u, root).with_context(|| format!("cloning {u}"))?;
         }
-        let report = index_worktree(&IndexOptions {
-            root: root.clone(),
-            store: opts.store.clone(),
-            repo: r.id.clone(),
-            budget: opts.budget.clone(),
-            threads: opts.threads,
-            ..IndexOptions::default()
-        })
-        .with_context(|| format!("indexing {}", root.display()))?;
+        let report = index_worktree_with_embedder(&member_options(r, root, crate::Flip::Hold), &[], loader)
+            .with_context(|| format!("indexing {}", root.display()))?;
         indexed.push(report);
     }
+    let held = flip_together(opts, &targets, &mut indexed, &member_options, loader)?;
     let repos_ms = started.elapsed().as_millis() as u64;
     let t = Instant::now();
     let mut sync = RefSync::default();
@@ -322,12 +362,74 @@ pub fn index_org(opts: &OrgIndexOptions) -> anyhow::Result<OrgIndexReport> {
         indexed,
         refs: sync.reports,
         ref_errors: sync.errors,
+        held,
         update,
         repos_ms,
         refs_ms,
         org_ms,
         duration_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+/// Step 2 of [`index_org_with_embedder`]: republishes the members whose
+/// flip was held, unless a member of the organization that this run did
+/// not embed still serves another model. Returns what was left held.
+fn flip_together(
+    opts: &OrgIndexOptions,
+    targets: &[(&OrgRepoConfig, PathBuf)],
+    indexed: &mut [IndexReport],
+    member_options: &dyn Fn(&OrgRepoConfig, &Path, crate::Flip) -> IndexOptions,
+    loader: &dyn crate::EmbedderLoader,
+) -> anyhow::Result<Vec<String>> {
+    let Some(model_key) = indexed.iter().filter_map(|r| r.vectors.as_ref()).find(|v| v.held).map(|v| &v.model_key)
+    else {
+        return Ok(Vec::new());
+    };
+    let model_key = model_key.clone();
+    // Members outside this run (`only`): a lexical one has no model, one
+    // with other vectors would make the organization serve two.
+    let store = Store::open(&opts.store)?;
+    let entries = store.entries()?;
+    let mut others = Vec::new();
+    for r in &opts.config.repos {
+        let root = opts.config.root_of(r, &opts.store);
+        if targets.iter().any(|(_, t)| *t == root) {
+            continue;
+        }
+        let canon = std::fs::canonicalize(&root).unwrap_or(root);
+        let Some(e) = entries.iter().find(|e| Path::new(&e.root) == canon) else { continue };
+        let seg = store.open_segment(&e.segment_id)?;
+        if let Some(m) = seg.vectors_meta().filter(|m| m.rows > 0 && m.model_key != model_key) {
+            others.push(format!("{} serves `{}`", e.repo, m.preset));
+        }
+    }
+    if !others.is_empty() {
+        let why = others.join(", ");
+        warn!(org = %opts.config.name, "vectors embedded and not published: {why}; index every member with --embed");
+        return Ok(indexed
+            .iter()
+            .filter(|r| r.vectors.as_ref().is_some_and(|v| v.held))
+            .map(|r| format!("{}: {why}", r.segment.snapshot.repo))
+            .collect());
+    }
+    for ((r, root), report) in targets.iter().zip(indexed.iter_mut()) {
+        let Some(first) = report.vectors.clone().filter(|v| v.held) else { continue };
+        let mut flipped = index_worktree_with_embedder(&member_options(r, root, crate::Flip::Auto), &[], loader)
+            .with_context(|| format!("publishing the vectors of {}", root.display()))?;
+        // The report says what the member cost: the first pass embedded.
+        if let Some(v) = flipped.vectors.as_mut() {
+            v.cached = first.cached;
+            v.embedded = first.embedded;
+            v.tokens = first.tokens;
+            v.embed_ms += first.embed_ms;
+            v.publications += first.publications;
+            v.kept = first.kept;
+            v.serving = first.serving;
+        }
+        flipped.duration_ms += report.duration_ms;
+        *report = flipped;
+    }
+    Ok(Vec::new())
 }
 
 /// Builds or updates the organization layer of `opts.config` with the
@@ -525,6 +627,29 @@ fn report_unowned<'a>(
 /// refs: the generation does not record the file's).
 fn generation_members(g: &org::OrgGeneration) -> Vec<OrgMember> {
     g.repos.iter().map(|r| OrgMember { root: r.default.root.clone(), url: r.url.clone(), refs: Vec::new() }).collect()
+}
+
+/// Why indexing `root` on its own must hold its flip to the model of
+/// `embed_key` (RFC 0007 §18.5, rule 7): it is a member of an organization
+/// in which another member serves another model, so publishing its new
+/// vectors would leave the organization on two. `None` when it may flip:
+/// it is in no organization, or the others are lexical or on that model.
+pub fn held_by_org(store_dir: &Path, root: &Path, embed_key: &str) -> anyhow::Result<Option<String>> {
+    let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon = canon.to_string_lossy();
+    let store = Store::open(store_dir)?;
+    for g in org::list_orgs(store_dir)? {
+        if !g.repos.iter().any(|r| r.default.root == canon) {
+            continue;
+        }
+        for r in g.repos.iter().filter(|r| r.default.root != canon) {
+            let Ok(seg) = store.open_segment(&r.default.segment_id) else { continue };
+            if let Some(m) = seg.vectors_meta().filter(|m| m.rows > 0 && m.embed_key != embed_key) {
+                return Ok(Some(format!("in organization `{}`, {} serves `{}`", g.name, r.repo, m.preset)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Updates every organization of the store whose current generation has a

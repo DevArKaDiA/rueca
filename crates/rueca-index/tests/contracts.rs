@@ -121,6 +121,7 @@ fn contracts_link_across_repositories() {
         budget: Default::default(),
         threads: Some(2),
         only: None,
+        embed: None,
     };
     let r = index_org(&opts).unwrap();
     assert!(r.ref_errors.is_empty() && r.update.link_errors.is_empty(), "{:?}", r.update);
