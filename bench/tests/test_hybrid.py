@@ -41,6 +41,25 @@ def hybrid_env(clean_env, fake_rueca, tmp_path):
     return tmp_path
 
 
+def test_vector_mask_is_its_own_run_directory_and_query_variable(clean_env):
+    """RFC 0007 §18.8: a masked run is a vector-mode run of its own, told to
+    the binary on every call; the lexical arm ignores the variable."""
+    clean_env.setenv("RUECA_BENCH_VECTOR_MASK", "0.5")
+    assert RuecaConfig.from_env().mask is None and RuecaConfig.from_env().env() == {}
+    cfg = RuecaConfig.from_env(mode="hybrid")
+    assert cfg.mask == 0.5 and cfg.run_label() == "rueca-hybrid/qwen3-0.6b-q8-a0.5-n100-minmax-cov50"
+    assert cfg.env()["RUECA_VECTOR_MASK"] == "0.5" and "masked to 50%" in cfg.describe()
+    assert RuecaConfig("hybrid", mask=0.99).tag().endswith("-cov99")
+    assert "RUECA_VECTOR_MASK" not in RuecaConfig("hybrid").env()
+    # A custom model's name is a directory name too.
+    assert RuecaConfig("hybrid", "custom:acme").tag().startswith("custom_acme-a0.5")
+    for bad in (1.0, -0.1):
+        with pytest.raises(ValueError):
+            RuecaConfig("hybrid", mask=bad)
+    with pytest.raises(ValueError):
+        RuecaConfig("lexical", mask=0.5)
+
+
 def _calls(tmp_path) -> list[list[str]]:
     return [json.loads(x) for x in (tmp_path / "calls.jsonl").read_text().splitlines()]
 

@@ -34,6 +34,14 @@ Stores stay per instance, but every call shares one Rust vector cache
 `<bench cache>/rueca-vectors`), so a commit re-embeds only the symbols whose
 canonical text changed; model weights come from `$RUECA_MODEL_DIR`, else
 the default store's `models/` (`$RUECA_HOME`, else `~/.cache/rueca`).
+
+**Partial coverage** (RFC 0007 §18.8): `RUECA_BENCH_VECTOR_MASK` = a share
+in `[0, 1)` runs a vector mode as if only that share of each snapshot's
+vectors existed (`RUECA_VECTOR_MASK` on every query: the binary hides the
+others by vector key and scores them by the lexical-only rule, as it does
+for symbols still being embedded). The index is the complete one, so a
+masked run costs queries only; its outputs go to their own directory
+(`…-cov50` for 0.5).
 """
 
 from __future__ import annotations
@@ -263,8 +271,14 @@ class RuecaConfig:
     alpha: float = DEFAULT_ALPHA
     fusion_n: int = DEFAULT_FUSION_N
     norm: str = DEFAULT_NORM
+    # Share of the vectors the queries may use (None: all of them).
+    mask: float | None = None
 
     def __post_init__(self) -> None:
+        if self.mask is not None and not 0.0 <= self.mask < 1.0:
+            raise ValueError(f"vector mask {self.mask}: a share in [0, 1)")
+        if self.mask is not None and self.mode == "lexical":
+            raise ValueError("a vector mask needs a vector mode (hybrid or semantic)")
         if self.mode not in MODES:
             raise ValueError(f"retrieval mode {self.mode!r}: choose from {MODES}")
         if self.norm not in NORMS:
@@ -275,12 +289,16 @@ class RuecaConfig:
     @classmethod
     def from_env(cls, mode: str | None = None) -> "RuecaConfig":
         env = os.environ.get
+        mode = mode or env("RUECA_BENCH_RUECA_MODE") or "lexical"
+        # A mask says nothing to the lexical arm, which runs next to it.
+        mask = env("RUECA_BENCH_VECTOR_MASK") if mode != "lexical" else None
         return cls(
-            mode=mode or env("RUECA_BENCH_RUECA_MODE") or "lexical",
+            mode=mode,
             preset=env("RUECA_BENCH_VECTOR_PRESET") or DEFAULT_PRESET,
             alpha=float(env("RUECA_FUSION_ALPHA") or DEFAULT_ALPHA),
             fusion_n=int(env("RUECA_FUSION_N") or DEFAULT_FUSION_N),
             norm=env("RUECA_FUSION_NORM") or DEFAULT_NORM,
+            mask=float(mask) if mask else None,
         )
 
     @property
@@ -292,7 +310,8 @@ class RuecaConfig:
         return f"rueca-{self.mode}" if self.embeds else "rueca"
 
     def tag(self) -> str:
-        return f"{self.preset}-a{self.alpha:g}-n{self.fusion_n}-{self.norm}"
+        cov = "" if self.mask is None else f"-cov{self.mask * 100:g}"
+        return f"{safe_name(self.preset)}-a{self.alpha:g}-n{self.fusion_n}-{self.norm}{cov}"
 
     def run_label(self) -> str:
         """Directory of the outputs under `runs/<suite>/`: `rueca` (lexical,
@@ -303,16 +322,22 @@ class RuecaConfig:
         """Environment of every `rueca` call (empty for lexical)."""
         if not self.embeds:
             return {}
-        return {
+        out = {
             "RUECA_FUSION_ALPHA": f"{self.alpha:g}",
             "RUECA_FUSION_N": str(self.fusion_n),
             "RUECA_FUSION_NORM": self.norm,
             "RUECA_VECTOR_DIR": str(rueca_vector_dir()),
             "RUECA_MODEL_DIR": str(rueca_model_dir()),
         }
+        if self.mask is not None:
+            out["RUECA_VECTOR_MASK"] = f"{self.mask:g}"
+        return out
 
     def describe(self) -> str:
-        return f"mode {self.mode}, preset {self.preset}, alpha {self.alpha:g}, N {self.fusion_n}, {self.norm}" if self.embeds else "mode lexical"
+        if not self.embeds:
+            return "mode lexical"
+        cov = "" if self.mask is None else f", vectors masked to {self.mask * 100:g}%"
+        return f"mode {self.mode}, preset {self.preset}, alpha {self.alpha:g}, N {self.fusion_n}, {self.norm}{cov}"
 
     def as_dict(self) -> dict:
         return asdict(self)
