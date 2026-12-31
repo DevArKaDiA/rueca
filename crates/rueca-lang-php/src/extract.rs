@@ -51,7 +51,7 @@ pub(crate) fn extract(source: &[u8], budget: &Budget) -> Result<FileFacts, Extra
         locals,
     };
     ex.visit_children(root, 0);
-    let contracts = crate::contracts::extract(root, source, &ex.defs, budget.max_depth);
+    let (contracts, mounts) = crate::contracts::extract(root, source, &ex.defs, budget.max_depth);
 
     Ok(FileFacts {
         definitions: ex.defs,
@@ -60,7 +60,58 @@ pub(crate) fn extract(source: &[u8], budget: &Budget) -> Result<FileFacts, Extra
         parse_errors: count_errors(&tree),
         line_count: line_count(source),
         contracts,
+        mounts,
     })
+}
+
+/// Statically known include path: string literals, `__DIR__`,
+/// `dirname(__DIR__ [, n])`, `dirname(__FILE__)` and
+/// `DIRECTORY_SEPARATOR`, joined with `.`. `__DIR__` stays as a prefix
+/// for [`crate::composer::resolve_path`].
+pub(crate) fn static_path(node: Node<'_>, src: &[u8], depth: usize) -> Option<String> {
+    if depth > 16 {
+        return None;
+    }
+    match node.kind() {
+        "string" | "encapsed_string" => plain_string_value(text_of(node, src).trim()),
+        "parenthesized_expression" => static_path(named_children(node).into_iter().next()?, src, depth + 1),
+        "name" => match text_of(node, src).as_ref() {
+            "__DIR__" => Some("__DIR__".into()),
+            "DIRECTORY_SEPARATOR" => Some("/".into()),
+            _ => None,
+        },
+        "binary_expression" => {
+            let op = node.child_by_field_name("operator")?;
+            if op.kind() != "." {
+                return None;
+            }
+            let l = static_path(node.child_by_field_name("left")?, src, depth + 1)?;
+            let r = static_path(node.child_by_field_name("right")?, src, depth + 1)?;
+            Some(format!("{l}{r}"))
+        }
+        "function_call_expression" => {
+            let f = node.child_by_field_name("function")?;
+            if !text_of(f, src).trim_start_matches('\\').eq_ignore_ascii_case("dirname") {
+                return None;
+            }
+            let args: Vec<Node<'_>> = named_children(node.child_by_field_name("arguments")?)
+                .into_iter()
+                .filter(|a| a.kind() == "argument")
+                .collect();
+            let first = named_children(*args.first()?).into_iter().next()?;
+            let base = match text_of(first, src).as_ref() {
+                "__DIR__" => "__DIR__".to_string(),
+                "__FILE__" => return (args.len() == 1).then(|| "__DIR__".to_string()),
+                _ => return None,
+            };
+            let levels = match args.get(1) {
+                Some(a) => text_of(*a, src).trim().parse::<usize>().ok()?.min(16),
+                None => 1,
+            };
+            Some(format!("{base}{}", "/..".repeat(levels)))
+        }
+        _ => None,
+    }
 }
 
 /// The class-like declaration being visited.
@@ -255,12 +306,47 @@ impl<'s> Extractor<'s> {
             .and_then(|o| named_children(o).into_iter().find(|c| c.kind() != "comment"))
             .filter(|n| n.kind() == "object_creation_expression")
             .and_then(|n| named_children(n).into_iter().find(|c| matches!(c.kind(), "name" | "qualified_name")));
-        if let Some(class) = created
+        if let Some(class) = created.or_else(|| self.container_class(object))
             && let Some(r) = self.typed_receiver(&self.name_text(class), "->")
         {
             return r;
         }
         truncate_chars(&one_line(object, object.start_byte(), object.end_byte(), &[], self.source), MAX_ONE_LINE)
+    }
+
+    /// The class a Laravel container call builds: `app(Foo::class)`,
+    /// `resolve(Foo::class)`, `app()->make(Foo::class)`, `App::make(Foo::class)`
+    /// (one argument, a `::class` constant).
+    fn container_class<'t>(&self, call: Node<'t>) -> Option<Node<'t>> {
+        let helper = |f: Node<'_>| matches!(self.text(f).trim_start_matches('\\'), "app" | "resolve");
+        let container = match call.kind() {
+            "function_call_expression" => call.child_by_field_name("function").is_some_and(helper),
+            "member_call_expression" | "scoped_call_expression" => {
+                let make = call.child_by_field_name("name").is_some_and(|n| self.text(n) == "make");
+                let on_app = match call.child_by_field_name("object") {
+                    Some(o) => {
+                        o.kind() == "function_call_expression"
+                            && o.child_by_field_name("function")
+                                .is_some_and(|f| self.text(f).trim_start_matches('\\') == "app")
+                            && o.child_by_field_name("arguments").is_some_and(|a| a.named_child_count() == 0)
+                    }
+                    None => call.child_by_field_name("scope").is_some_and(|s| {
+                        self.ctx
+                            .class_fqn(&self.text(s))
+                            .is_some_and(|f| f == "App" || f == "Illuminate\\Support\\Facades\\App")
+                    }),
+                };
+                make && on_app
+            }
+            _ => false,
+        };
+        let args = named_children(call.child_by_field_name("arguments").filter(|_| container)?);
+        let [arg] = args.as_slice() else { return None };
+        let constant =
+            named_children(*arg).into_iter().next().filter(|c| c.kind() == "class_constant_access_expression")?;
+        let parts = named_children(constant);
+        let [class, name] = parts.as_slice() else { return None };
+        (self.text(*name) == "class" && matches!(class.kind(), "name" | "qualified_name")).then_some(*class)
     }
 
     // -----------------------------------------------------------------------
@@ -510,7 +596,7 @@ impl<'s> Extractor<'s> {
     /// dynamic paths are visited as expressions.
     fn visit_include(&mut self, node: Node<'_>, depth: usize) {
         let Some(arg) = named_children(node).into_iter().find(|c| c.kind() != "comment") else { return };
-        match self.static_path(arg, 0) {
+        match static_path(arg, self.source, 0) {
             Some(path) if !path.is_empty() => self.imports.push(Import {
                 module: path,
                 relative_level: 0,
@@ -521,56 +607,6 @@ impl<'s> Extractor<'s> {
                 span: span_of(node),
             }),
             _ => self.visit(arg, depth + 1),
-        }
-    }
-
-    /// Statically known include path: string literals, `__DIR__`,
-    /// `dirname(__DIR__ [, n])`, `dirname(__FILE__)` and
-    /// `DIRECTORY_SEPARATOR`, joined with `.`. `__DIR__` stays as a prefix
-    /// for [`crate::composer::resolve_path`].
-    fn static_path(&self, node: Node<'_>, depth: usize) -> Option<String> {
-        if depth > 16 {
-            return None;
-        }
-        match node.kind() {
-            "string" | "encapsed_string" => plain_string_value(self.text(node).trim()),
-            "parenthesized_expression" => self.static_path(named_children(node).into_iter().next()?, depth + 1),
-            "name" => match self.text(node).as_str() {
-                "__DIR__" => Some("__DIR__".into()),
-                "DIRECTORY_SEPARATOR" => Some("/".into()),
-                _ => None,
-            },
-            "binary_expression" => {
-                let op = node.child_by_field_name("operator")?;
-                if op.kind() != "." {
-                    return None;
-                }
-                let l = self.static_path(node.child_by_field_name("left")?, depth + 1)?;
-                let r = self.static_path(node.child_by_field_name("right")?, depth + 1)?;
-                Some(format!("{l}{r}"))
-            }
-            "function_call_expression" => {
-                let f = node.child_by_field_name("function")?;
-                if !self.text(f).trim_start_matches('\\').eq_ignore_ascii_case("dirname") {
-                    return None;
-                }
-                let args: Vec<Node<'_>> = named_children(node.child_by_field_name("arguments")?)
-                    .into_iter()
-                    .filter(|a| a.kind() == "argument")
-                    .collect();
-                let first = named_children(*args.first()?).into_iter().next()?;
-                let base = match self.text(first).as_str() {
-                    "__DIR__" => "__DIR__".to_string(),
-                    "__FILE__" => return (args.len() == 1).then(|| "__DIR__".to_string()),
-                    _ => return None,
-                };
-                let levels = match args.get(1) {
-                    Some(a) => self.text(*a).trim().parse::<usize>().ok()?.min(16),
-                    None => 1,
-                };
-                Some(format!("{base}{}", "/..".repeat(levels)))
-            }
-            _ => None,
         }
     }
 
@@ -758,7 +794,9 @@ impl<'s> Extractor<'s> {
     }
 
     /// Declared class of each property, from typed property declarations
-    /// and promoted constructor parameters.
+    /// and promoted constructor parameters; then, for the properties these
+    /// leave untyped, from `$this->repo = $repo;` in the constructor with
+    /// `$repo` a typed parameter.
     fn property_types(&self, members: &[Node<'_>]) -> HashMap<String, String> {
         let mut out = HashMap::new();
         for m in members {
@@ -766,6 +804,65 @@ impl<'s> Extractor<'s> {
                 self.add_property_type(&mut out, var, class);
             }
         }
+        for m in members {
+            for (name, class) in self.constructor_assigned_classes(*m) {
+                let resolved = match relative_class(&class) {
+                    Some(rel) => Some(rel.to_string()),
+                    None => self.ctx.class_fqn(&class),
+                };
+                if let Some(r) = resolved {
+                    out.entry(name).or_insert(r);
+                }
+            }
+        }
+        out
+    }
+
+    /// `$this->name = $param;` statements of a constructor body whose
+    /// parameter declares one class: (`name`, class as written). A property
+    /// assigned twice is left out.
+    fn constructor_assigned_classes(&self, m: Node<'_>) -> Vec<(String, String)> {
+        let is_ctor = m.kind() == "method_declaration"
+            && m.child_by_field_name("name").is_some_and(|n| self.text(n).eq_ignore_ascii_case("__construct"));
+        let (Some(params), Some(body)) =
+            (m.child_by_field_name("parameters").filter(|_| is_ctor), m.child_by_field_name("body"))
+        else {
+            return Vec::new();
+        };
+        let typed: HashMap<String, String> = named_children(params)
+            .into_iter()
+            .filter(|p| p.kind() == "simple_parameter")
+            .filter_map(|p| {
+                let name = self.text(p.child_by_field_name("name")?);
+                Some((name, single_class(p.child_by_field_name("type")?, self.source)?))
+            })
+            .collect();
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut twice: Vec<String> = Vec::new();
+        for statement in named_children(body) {
+            let Some(assign) = Some(statement)
+                .filter(|s| s.kind() == "expression_statement")
+                .and_then(|s| named_children(s).into_iter().next())
+                .filter(|a| a.kind() == "assignment_expression")
+            else {
+                continue;
+            };
+            let (Some(left), Some(right)) = (assign.child_by_field_name("left"), assign.child_by_field_name("right"))
+            else {
+                continue;
+            };
+            let Some(prop) = self.this_property(left).map(|n| self.text(n)) else { continue };
+            if out.iter().any(|(n, _)| *n == prop) {
+                twice.push(prop);
+                continue;
+            }
+            if let Some(class) =
+                Some(right).filter(|r| r.kind() == "variable_name").and_then(|r| typed.get(&self.text(r)))
+            {
+                out.push((prop, class.clone()));
+            }
+        }
+        out.retain(|(n, _)| !twice.contains(n));
         out
     }
 

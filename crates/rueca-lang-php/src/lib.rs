@@ -106,7 +106,11 @@
 //!   `$this->property` has a declared class (typed parameter or docblock
 //!   `@param`, `catch`, `new` assignment, an inline `/** @var Foo $x */`
 //!   before the assignment, typed, promoted or `@var` property of the same
-//!   class), `(new Foo())->m()` → `\App\Foo->`, else the source text
+//!   class, a property its constructor assigns once from a typed
+//!   parameter: `$this->repo = $repo;`), `(new Foo())->m()` and the
+//!   Laravel container calls `app(Foo::class)->m()`,
+//!   `resolve(Foo::class)`, `app()->make(Foo::class)`,
+//!   `App::make(Foo::class)` → `\App\Foo->`, else the source text
 //!   (≤ 200 chars); `X::m()` → receiver `\App\X`; `self::m()`,
 //!   `static::m()`, `parent::m()` → receivers `self`, `static`, `parent`.
 //!   Builtins are reported; the resolver filters them.
@@ -144,6 +148,16 @@
 //! prefixes composed), Symfony `#[Route]` attributes, Slim / Lumen routes,
 //! and Guzzle / `Http::` / curl client calls; the patterns and their
 //! evidence are listed in the `contracts` module docs.
+//!
+//! A Laravel route names its handler in another file, so its hint carries
+//! it (`ContractHint::handler`): `'Controller@method'` (relative to the
+//! group namespace), `[Controller::class, 'method']`, an invokable
+//! `Controller::class`, a method of `Route::controller(X::class)`, a
+//! resource action. `FileFacts::mounts` lists the route files a file
+//! mounts with their prefix and namespace: a `RouteServiceProvider`'s
+//! `Route::prefix('api')->namespace($this->namespace)->group(base_path('routes/api.php'))`,
+//! a `require` inside a group, `->withRouting(api: …)`. The resolver
+//! composes both (`contracts/laravel.rs`).
 //!
 //! # Laravel config files
 //!
@@ -191,8 +205,9 @@
 //! - Magic methods (`__call`, `__callStatic`, `__get`), Laravel facades and
 //!   the service container, `$this->$name()` and other dynamic calls are not
 //!   modelled; calls through them end up unresolved or as name-only guesses.
-//! - Dynamic properties and properties declared only in a parent class in
-//!   another file give no receiver type.
+//! - Dynamic properties give no receiver type. A property declared in a
+//!   parent class in another file gives none here; the resolver types it
+//!   from the parent's declaration.
 //! - Receiver typing is syntactic: a variable is typed only when every
 //!   binding in its scope declares or constructs the same class; return
 //!   types of called methods are not followed (`$a->b()->c()`).
@@ -250,8 +265,10 @@ impl LanguagePack for PhpPack {
     fn extractor_version(&self) -> u32 {
         // 2: env var / config key reads and Laravel config keys (RFC 0003 §7);
         // 3: `(new Foo())->m()` and inline `/** @var Foo $x */` receivers;
-        // 4: contract hints (RFC 0006 phase 4).
-        4
+        // 4: contract hints (RFC 0006 phase 4);
+        // 5: Laravel route handlers and mounts; properties typed by a
+        // constructor assignment, container calls as receivers.
+        5
     }
     fn extract(
         &self,

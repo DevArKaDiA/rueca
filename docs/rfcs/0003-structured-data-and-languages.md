@@ -1185,6 +1185,61 @@ in extensions as bases, property-wrapper and macro-generated members,
 result-builder implicit calls, `#if` evaluation, Info.plist / xcconfig
 keys, CocoaPods and Carthage manifests, Vapor routes.
 
+### 10.4i PHP: Laravel routes and receivers (addendum, 2026-12-30)
+
+PHP shipped before this RFC (§12, phase 0). This addendum records what the
+pack learned from Laravel applications.
+
+**Routes name their handler in another file.** Every other pack finds a
+route's handler in the route's own file (`owner`). Laravel declares routes
+in `routes/*.php` and names a controller method by text or by class
+constant, so the contract row stayed on the route file. Two facts close
+the gap (model changes, `FACTS_FORMAT` 4):
+
+- `ContractHint::handler`: the handler's qualified name, and whether it is
+  relative to a namespace the file does not know.
+- `FileFacts::mounts`: the route files a file mounts, each with a path
+  prefix and a handler namespace.
+
+| Source | Fact |
+|---|---|
+| `'Api\StateController@zip'`, `['uses' => '…']` | handler `Api\StateController::zip`, relative (group namespaces applied; a leading `\` makes it absolute) |
+| `[StateController::class, 'zip']` | handler by the file's `use`s, absolute |
+| `StateController::class`, `'StateController'` | `::__invoke` |
+| `Route::controller(X::class)->group(…)` + `'zip'` | `X::zip` |
+| `Route::resource` / `apiResource` | one hint per action; a literal `only` / `except` filters, `a.b` nests |
+| `…->group(base_path('routes/api.php'))`, `require` in a group, `loadRoutesFrom`, `withRouting(web:, api:, apiPrefix:)` | a mount: prefix, namespace (`$this->namespace` from the class's `$namespace` property) |
+
+The resolver composes them: a mounted file's routes get the prefix and
+its relative handlers the namespace; the row goes on the method (own or
+inherited), on the class when the method is vendor code, else stays on the
+route file. A file nothing mounts gets `/api` for `routes/api.php` and
+resolves a relative handler as written, else as the only class whose name
+ends with it. Nothing dynamic is guessed: a variable action, an
+interpolated string or a computed namespace give no handler.
+
+**Receivers and outcomes** (same pass):
+
+- a property the constructor assigns from a typed parameter
+  (`$this->repo = $repo;`) is typed like a promoted one;
+- `$this->prop` whose property a base class declares in another file is
+  typed by the resolver from that declaration;
+- `app(Foo::class)`, `resolve(Foo::class)`, `app()->make(Foo::class)` are
+  receivers of class `Foo`;
+- an unqualified function the project does not declare (`view()`,
+  `config()`) is external, not unresolved;
+- a vendor class is not matched to a project file that shares its name
+  and directory tail (`Illuminate\Http\Request` → `app/Http/Request.php`
+  gave wrong edges).
+
+Measurements and what was left out:
+[decisions, 2026-12-30](../decisions.md#2026-12-30--php-laravel-routes-land-on-their-controller-methods).
+Not done: call results typed from declared return types
+(`$this->pages->find()->getUrl()`), Eloquent models and factories,
+facades resolved to their service, `Route::resources([…])`, singleton
+resources, `Route::view` / `redirect`, routes registered on a variable
+router other than `$router` / `$app`.
+
 ### 10.5 Risks
 
 | Risk | Impact | Mitigation |

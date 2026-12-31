@@ -3,6 +3,7 @@
 <details>
 <summary>Contents</summary>
 
+- [2026-12-30 — PHP: Laravel routes land on their controller methods](#2026-12-30--php-laravel-routes-land-on-their-controller-methods)
 - [2026-12-27 — Semantic search, PR A: niceness on macOS, the measured thread budget, what an answer says while vectors are partial (RFC 0007 §18)](#2026-12-27--semantic-search-pr-a-niceness-on-macos-the-measured-thread-budget-what-an-answer-says-while-vectors-are-partial-rfc-0007-18)
 - [2026-12-27 — Semantic search: the owner's answers to RFC 0007 §18.10; the Jina code embedders](#2026-12-27--semantic-search-the-owners-answers-to-rfc-0007-1810-the-jina-code-embedders)
 - [2026-12-26 — Semantic search: CPU first, a core reserve, resumable indexing with an ETA, a model registry (RFC 0007 §18)](#2026-12-26--semantic-search-cpu-first-a-core-reserve-resumable-indexing-with-an-eta-a-model-registry-rfc-0007-18)
@@ -76,6 +77,101 @@
 - [2026-10-20 — Open source, vendor-neutral](#2026-10-20--open-source-vendor-neutral)
 
 </details>
+
+## 2026-12-30 — PHP: Laravel routes land on their controller methods
+
+A Laravel application lists its routes in `routes/*.php` and names each
+controller method by text (`'Api\StateController@zip'`) or by class
+constant. The contract rows stayed on the route file, so `list_contracts`
+and `trace` stopped one step short of the code. Design: RFC 0003 §10.4i.
+
+**Decided**
+
+- The PHP pack reports the handler a route names
+  (`ContractHint::handler`) and the route files a file mounts with their
+  prefix and namespace (`FileFacts::mounts`); the resolver puts the row on
+  the method. `FACTS_FORMAT` 4, PHP extractor 5.
+- Nothing dynamic is linked: a variable action, an interpolated string or
+  a computed namespace leave the row on the route file.
+- A method that comes from vendor code (`AuthenticatesUsers::login`) puts
+  the row on the controller class: the class is known, the method is not
+  in the snapshot.
+- A route file nothing mounts gets Laravel's `/api` for `routes/api.php`,
+  and a relative handler resolves only when exactly one class ends with
+  that name.
+- `rueca index` prints resolved, outside the project (external, builtin)
+  and unresolved apart. The single percentage read as a quality number
+  and was mostly vendor code.
+
+**Measured** on public MIT applications at pinned commits (the baseline is
+`main` at 1396658):
+
+| Application | Routes naming a handler | Linked | To a method / to the class |
+|---|---:|---:|---|
+| BookStack `173fd868` | 347 | 347 | 347 / 0 |
+| BookStack v0.29.3 `29ddb6e1` (Laravel 6, string actions) | 180 | 180 | 175 / 5 |
+| koel `f832b953` | 225 | 225 | 195 / 30 |
+| laravel.io `7edd0116` | 69 | 69 | 60 / 9 |
+
+- Before: 0 of them. Every row was on the route file.
+- Precision: all 821 links re-derived from the route line by a separate
+  regex script (class through the file's `use`s and aliases, method,
+  resource action by key, the method declared in the linked file): 821
+  agree, 0 differ. The 44 class rows are methods the controller does not
+  declare (vendor traits, resource actions it does not implement).
+- koel also has 5 closure routes and 1 with a variable action: no handler.
+
+References, before → after:
+
+| Application | Resolved | External | Unresolved | Resolved of what the project can answer |
+|---|---|---|---|---|
+| BookStack | 47.6% → 48.4% | 11,006 → 13,243 | 21,613 → 18,814 | 60.7% → 64.4% |
+| BookStack v0.29.3 | 30.0% → 30.5% | 3,328 → 4,504 | 6,839 → 5,579 | 40.7% → 46.2% |
+| koel | 38.8% → 38.9% | 21,959 → 23,904 | 23,032 → 21,018 | 56.5% → 58.8% |
+| laravel.io | 26.2% → 26.2% | 3,707 → 3,984 | 3,233 → 2,956 | 44.3% → 46.5% |
+
+- The headline rate barely moves, and that is the finding: between a
+  quarter and almost half of a Laravel application's references go to
+  vendor code or builtins, and most of the rest that fails is a call on a
+  value whose type only the framework knows
+  (`Song::factory()->create()`, `$this->get(…)->assertOk()`).
+- What changed is the kind of answer. BookStack: `type_resolved` 12,151 →
+  14,277, `heuristic` (unique method name, 0.5) 4,174 → 2,812.
+- Causes fixed: properties typed by a constructor assignment; typed
+  properties of a base class in another file; `app(Foo::class)`;
+  framework helpers counted as external; vendor classes matched to a
+  project file with the same name (wrong edges, e.g.
+  `Illuminate\Http\Request` → `app/Http/Request.php`).
+
+PHP structure suite (PHPStan gold, monolog and commonmark), same gold,
+`main` → this change:
+
+| Metric | Before | After | Floor |
+|---|---:|---:|---:|
+| Callers precision | 0.9929 | 0.9936 | 0.90 |
+| Callees precision | 0.9954 | 0.9954 | 0.90 |
+| Callers recall | 0.9326 | 0.9326 | 0.75 |
+| Callees recall | 0.9051 | 0.9072 | 0.75 |
+| Micro callee F1 | 0.9617 | 0.9617 | 0.90 |
+
+- 5 of 1,197 questions changed: 4 gained an interface method through a
+  constructor-assigned property, 1 lost two wrong callers (a vendor
+  `Embed\Embed` matched to the project's `Embed.php`).
+- Localization (40 gated instances): File Acc@5 0.625 and Function Acc@10
+  0.447, unchanged. `rueca-bench check`: no floor metric dropped. The
+  published scorecard was not regenerated.
+
+**Left out**
+
+- Call results typed from declared return types
+  (`$this->pages->find()->getUrl()`): the largest remaining group, and a
+  resolver feature of its own (the Rust and Ruby `$ret:` receivers).
+- Eloquent models, factories and facades resolved to their services.
+- `Route::resources([…])`, singleton resources, `Route::view` /
+  `redirect`, Lumen routes without a leading `/`.
+- A route → handler suite in the bench: S2 scores cross-repository pairs,
+  so this needs a suite of its own with a PHP route labeler; the script
+  above is the evidence for now.
 
 ## 2026-12-27 — Semantic search, PR A: niceness on macOS, the measured thread budget, what an answer says while vectors are partial (RFC 0007 §18)
 

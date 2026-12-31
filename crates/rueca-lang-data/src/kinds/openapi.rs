@@ -74,6 +74,7 @@ fn operation(out: &mut Out<'_>, ctx: &Ctx<'_>, path_entry: &Entry, op: &Entry) {
             span,
             owner: Some(id),
             framework: "openapi".into(),
+            handler: None,
         });
     }
 }

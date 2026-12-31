@@ -196,6 +196,7 @@ impl<'s> File<'s> {
             span: span_of(evidence),
             owner,
             framework: framework.to_string(),
+            handler: None,
         };
         if !self.hints.contains(&hint) {
             self.hints.push(hint);

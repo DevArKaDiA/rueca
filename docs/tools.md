@@ -850,9 +850,14 @@ Dangling entries are computed at query time, nothing is stored.
 "kind", "side", "key", "framework", "raw", "matches"}], "truncated",
 "next_offset"}`.
 
+A route whose handler is declared in another file (a Laravel route and
+its controller method) has the route declaration as `path` and `line` and
+the handler as `symbol` / `id`.
+
 Text, one line per entry (`key  side  framework
 repo:path#local-name Lline  (matches)`, `[s]` first with several
-snapshots):
+snapshots; `repo:path Lline -> handler/path#local-name` when the handler
+is in another file):
 
 ```text
 [0] local/api@worktree (worktree)

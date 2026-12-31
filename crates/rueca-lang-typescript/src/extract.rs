@@ -237,6 +237,7 @@ pub(crate) fn extract_tree(root: Node<'_>, src: &[u8], path: &str, max_depth: us
         parse_errors: 0,
         line_count: 0,
         contracts: Vec::new(),
+        mounts: Vec::new(),
     }
 }
 

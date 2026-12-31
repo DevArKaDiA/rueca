@@ -1121,7 +1121,8 @@ fn text_repositories(out: &mut String, r: &Value, multi: bool) {
 
 /// `key  side  framework  repo:path#symbol L12  (n)` per contract entry
 /// (`[s] ` first with several snapshots; `#symbol` is the local name of the
-/// symbol id, absent for file-level code).
+/// symbol id, absent for file-level code). A route whose handler is
+/// declared in another file is `repo:path L12 -> handler/path#symbol`.
 fn text_contracts(out: &mut String, r: &Value, multi: bool) {
     for e in r.as_array().into_iter().flatten() {
         if multi {
@@ -1136,10 +1137,23 @@ fn text_contracts(out: &mut String, r: &Value, multi: bool) {
             str_of(e, "repo"),
             e.get("path").and_then(Value::as_str).unwrap_or("(no file)")
         );
-        if let Some((_, local)) = str_of(e, "id").split_once('#').filter(|(_, l)| !l.is_empty()) {
-            let _ = write!(out, "#{local}");
+        let path = e.get("path").and_then(Value::as_str);
+        let id = str_of(e, "id");
+        let local = id.split_once('#').map(|(_, l)| l).filter(|l| !l.is_empty());
+        let declared = rueca_model::parse_symbol_id(id).map(|p| p.path).filter(|p| Some(p.as_str()) != path);
+        match (local, declared) {
+            // A route whose handler is in another file.
+            (Some(local), Some(file)) => {
+                let _ = write!(out, " L{} -> {file}#{local}", e["line"]);
+            }
+            (Some(local), None) => {
+                let _ = write!(out, "#{local} L{}", e["line"]);
+            }
+            (None, _) => {
+                let _ = write!(out, " L{}", e["line"]);
+            }
         }
-        let _ = writeln!(out, " L{}  ({})", e["line"], e["matches"]);
+        let _ = writeln!(out, "  ({})", e["matches"]);
     }
 }
 

@@ -214,7 +214,8 @@ impl Autoload {
     }
 
     /// Fallback: the unique `<Class>.php` whose directories end with the
-    /// most namespace segments (at least one). Global-namespace names have
+    /// most namespace segments (at least one), among the files no autoload
+    /// rule places in another namespace. Global-namespace names have
     /// no segment to match (`Redis`, `Exception` would hit any file of that
     /// name), so they resolve to nothing.
     fn by_suffix(&self, fqn: &str) -> Option<String> {
@@ -226,7 +227,10 @@ impl Autoload {
         let candidates = self.by_file_name.get(&format!("{short}.php"))?;
         let mut best: Option<(usize, &String)> = None;
         let mut tie = false;
-        for c in candidates {
+        // A file an autoload rule gives another namespace declares another
+        // class (`Illuminate\Http\Request` is not `app/Http/Request.php`).
+        let elsewhere = |c: &String| self.expected_namespace(c).is_some_and(|e| !e.eq_ignore_ascii_case(ns));
+        for c in candidates.iter().filter(|c| !elsewhere(c)) {
             let dirs: Vec<String> =
                 dir_of(c).split('/').filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect();
             let score = ns_segs.iter().rev().zip(dirs.iter().rev()).take_while(|(a, b)| a == b).count();
@@ -419,6 +423,11 @@ mod tests {
         assert_eq!(r("UserSeeder").as_deref(), Some("database/seeds/UserSeeder.php"));
         assert_eq!(r("App\\Models\\Missing"), None);
         assert_eq!(r("Illuminate\\Support\\Str"), None);
+        // A vendor class is not the project file with its name and tail.
+        let p2 = project(&["app/Http/Request.php"], &[("composer.json", LARAVEL)]);
+        let r2 = |m: &str| resolve_import("app/Http/X.php", &class_import(m), &p2, &cache);
+        assert_eq!(r2("Illuminate\\Http\\Request"), None);
+        assert_eq!(r2("App\\Http\\Request").as_deref(), Some("app/Http/Request.php"));
         let a = cache.get(&p);
         assert_eq!(a.expected_namespace("app/Models/User.php").as_deref(), Some("App\\Models"));
         assert_eq!(a.expected_namespace("app/Kernel.php").as_deref(), Some("App"));

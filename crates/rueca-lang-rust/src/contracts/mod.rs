@@ -198,7 +198,7 @@ impl<'s> File<'s> {
         let (start, end) = (span_of(range.0), span_of(range.1));
         let span = Span { end_byte: end.end_byte, end_line: end.end_line, end_col: end.end_col, ..start };
         let raw = self.raw(range.0, range.1);
-        let hint = ContractHint { side, kind, key, raw, span, owner, framework: framework.to_string() };
+        let hint = ContractHint { side, kind, key, raw, span, owner, framework: framework.to_string(), handler: None };
         if !self.hints.contains(&hint) {
             self.hints.push(hint);
         }

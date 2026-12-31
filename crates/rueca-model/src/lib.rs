@@ -17,7 +17,7 @@ use std::fmt;
 
 pub mod contract;
 
-pub use contract::{ContractHint, ContractKind, ContractRow, ContractSide};
+pub use contract::{ContractHint, ContractKind, ContractRow, ContractSide, HandlerRef, RouteMount};
 
 /// Test files by path: a `test`, `tests`, `__tests__`, `spec`, `specs`,
 /// `testing` or `e2e` directory, or a `test_*.py`, `*_test.py`, `conftest.py`,
@@ -685,7 +685,9 @@ impl Strategy {
 /// - 1: alpha 1 – alpha 2.
 /// - 2: RFC 0003 wave R — `Definition::is_declaration`, `Reference::arity`.
 /// - 3: RFC 0006 phase 4 — `FileFacts::contracts`.
-pub const FACTS_FORMAT: u32 = 3;
+/// - 4: route handlers in other files — `ContractHint::handler`,
+///   `FileFacts::mounts`.
+pub const FACTS_FORMAT: u32 = 4;
 
 /// Index of a [`Definition`] within its file's `definitions` vector.
 pub type LocalDefId = u32;
@@ -821,6 +823,9 @@ pub struct FileFacts {
     /// Contract ends found in the file: routes and spec operations it
     /// provides, endpoints it calls ([`contract`], RFC 0006 phase 4).
     pub contracts: Vec<ContractHint>,
+    /// Route files this file mounts under a prefix / handler namespace
+    /// ([`RouteMount`]); empty for most files.
+    pub mounts: Vec<RouteMount>,
 }
 
 // ---------------------------------------------------------------------------

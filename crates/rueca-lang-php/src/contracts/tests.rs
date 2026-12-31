@@ -157,3 +157,270 @@ class Api
         ])
     );
 }
+
+/// `(key, handler name, relative)` of the provider hints (`-` = none).
+fn handlers(src: &str) -> Vec<(String, String, bool)> {
+    facts(src)
+        .contracts
+        .iter()
+        .filter(|h| h.side == Provides)
+        .map(|h| match &h.handler {
+            Some(r) => (h.key.clone(), r.name.clone(), r.relative),
+            None => (h.key.clone(), "-".to_string(), false),
+        })
+        .collect()
+}
+
+fn handler_rows(v: &[(&str, &str, bool)]) -> Vec<(String, String, bool)> {
+    v.iter().map(|(a, b, c)| (a.to_string(), b.to_string(), *c)).collect()
+}
+
+#[test]
+fn laravel_handlers() {
+    let src = r#"<?php
+use App\Http\Controllers\StateController;
+use App\Http\Controllers\Admin as Adm;
+
+Route::get('/zip', 'Api\StateController@zip');
+Route::post('/zip', '\Vendor\Pkg\ZipController@store');
+Route::get('/a', [StateController::class, 'index']);
+Route::get('/b', [Adm\UserController::class, 'show']);
+Route::get('/c', ['uses' => 'StateController@c', 'as' => 'c']);
+Route::get('/d', StateController::class);
+Route::get('/e', 'InvokableController');
+Route::get('/f', ['App\\Http\\Controllers\\F', 'run']);
+Route::match(['get', 'post'], '/g', [StateController::class, 'g']);
+Route::any('/h', 'StateController@h');
+Route::get('/closure', function () {});
+Route::get('/dynamic', [$controller, 'x']);
+Route::get('/dynamic2', $action);
+Route::get('/dynamic3', [StateController::class, $method]);
+Route::get('/dynamic4', "{$class}@index");
+Route::get('/self', [self::class, 'x']);
+"#;
+    assert_eq!(
+        handlers(src),
+        handler_rows(&[
+            ("GET /zip", "Api\\StateController::zip", true),
+            ("POST /zip", "Vendor\\Pkg\\ZipController::store", false),
+            ("GET /a", "App\\Http\\Controllers\\StateController::index", false),
+            ("GET /b", "App\\Http\\Controllers\\Admin\\UserController::show", false),
+            ("GET /c", "StateController::c", true),
+            ("GET /d", "App\\Http\\Controllers\\StateController::__invoke", false),
+            ("GET /e", "InvokableController::__invoke", true),
+            ("GET /f", "App\\Http\\Controllers\\F::run", false),
+            ("GET /g", "App\\Http\\Controllers\\StateController::g", false),
+            ("POST /g", "App\\Http\\Controllers\\StateController::g", false),
+            ("* /h", "StateController::h", true),
+            ("GET /closure", "-", false),
+            ("GET /dynamic", "-", false),
+            ("GET /dynamic2", "-", false),
+            ("GET /dynamic3", "-", false),
+            ("GET /dynamic4", "-", false),
+            ("GET /self", "-", false),
+        ])
+    );
+}
+
+#[test]
+fn laravel_group_namespaces_and_controllers() {
+    let src = r#"<?php
+namespace App\Providers;
+
+use App\Http\Controllers\OrderController;
+
+Route::namespace('Api')->prefix('v1')->group(function () {
+    Route::get('/zip', 'StateController@zip');
+    Route::group(['namespace' => 'Admin', 'prefix' => 'admin'], function () {
+        Route::get('/users', 'UserController@index');
+        Route::get('/abs', '\App\Other\AbsController@index');
+    });
+    Route::namespace('\App\Legacy')->group(function () {
+        Route::get('/legacy', 'LegacyController@index');
+    });
+});
+Route::namespace($dynamic)->group(function () {
+    Route::get('/unknown', 'StateController@zip');
+    Route::get('/known', [OrderController::class, 'index']);
+});
+Route::controller(OrderController::class)->prefix('orders')->group(function () {
+    Route::get('/{id}', 'show');
+    Route::post('/', 'store');
+    Route::get('/other', [LocalController::class, 'other']);
+});
+Route::group(['controller' => OrderController::class], function () {
+    Route::get('/list', 'index');
+});
+"#;
+    assert_eq!(
+        handlers(src),
+        handler_rows(&[
+            ("GET /v1/zip", "Api\\StateController::zip", true),
+            ("GET /v1/admin/users", "Api\\Admin\\UserController::index", true),
+            ("GET /v1/admin/abs", "App\\Other\\AbsController::index", false),
+            ("GET /v1/legacy", "App\\Legacy\\LegacyController::index", true),
+            ("GET /unknown", "-", false),
+            ("GET /known", "App\\Http\\Controllers\\OrderController::index", false),
+            ("GET /orders/{}", "App\\Http\\Controllers\\OrderController::show", false),
+            ("POST /orders", "App\\Http\\Controllers\\OrderController::store", false),
+            ("GET /orders/other", "App\\Providers\\LocalController::other", false),
+            ("GET /list", "App\\Http\\Controllers\\OrderController::index", false),
+        ])
+    );
+}
+
+#[test]
+fn laravel_resources() {
+    let src = r#"<?php
+use App\Http\Controllers\PhotoController;
+
+Route::resource('photos', PhotoController::class)->only(['index', 'show']);
+Route::apiResource('posts', 'PostController')->except('destroy');
+Route::resource('tags', PhotoController::class, ['only' => ['store']]);
+Route::apiResource('photos.comments', PhotoController::class)->only('index', 'show')->names('x');
+Route::resource('shallow.items', PhotoController::class)->shallow();
+Route::resource('all', PhotoController::class)->only($list);
+"#;
+    let photo = "App\\Http\\Controllers\\PhotoController";
+    let mut want = vec![
+        ("GET /photos".to_string(), format!("{photo}::index"), false),
+        ("GET /photos/{}".to_string(), format!("{photo}::show"), false),
+        ("GET /posts".to_string(), "PostController::index".to_string(), true),
+        ("POST /posts".to_string(), "PostController::store".to_string(), true),
+        ("GET /posts/{}".to_string(), "PostController::show".to_string(), true),
+        ("PUT /posts/{}".to_string(), "PostController::update".to_string(), true),
+        ("PATCH /posts/{}".to_string(), "PostController::update".to_string(), true),
+        ("POST /tags".to_string(), format!("{photo}::store"), false),
+        ("GET /photos/{}/comments".to_string(), format!("{photo}::index"), false),
+        ("GET /photos/{}/comments/{}".to_string(), format!("{photo}::show"), false),
+    ];
+    // A list that is not literal filters nothing: the seven actions.
+    for (key, action) in [
+        ("GET /all", "index"),
+        ("POST /all", "store"),
+        ("GET /all/{}", "show"),
+        ("PUT /all/{}", "update"),
+        ("PATCH /all/{}", "update"),
+        ("DELETE /all/{}", "destroy"),
+        ("GET /all/create", "create"),
+        ("GET /all/{}/edit", "edit"),
+    ] {
+        want.push((key.to_string(), format!("{photo}::{action}"), false));
+    }
+    assert_eq!(handlers(src), want);
+}
+
+/// `(target, from_root, prefix, namespace)` of the mounts.
+fn mounts(src: &str) -> Vec<(String, bool, String, Option<String>)> {
+    facts(src).mounts.into_iter().map(|m| (m.target, m.from_root, m.prefix, m.namespace)).collect()
+}
+
+#[test]
+fn laravel_mounts() {
+    let provider = r#"<?php
+namespace App\Providers;
+
+class RouteServiceProvider extends ServiceProvider
+{
+    protected $namespace = 'App\\Http\\Controllers';
+
+    public function map()
+    {
+        Route::prefix('api')->middleware('api')->namespace($this->namespace . '\Api')->group(base_path('routes/api.php'));
+        Route::group(['middleware' => 'web', 'namespace' => $this->namespace], function ($router) {
+            require base_path('routes/web.php');
+        });
+        Route::middleware('web')->namespace($this->other)->group(__DIR__ . '/../../routes/extra.php');
+        Route::prefix($prefix)->group(function () {
+            $this->loadRoutesFrom(__DIR__ . '/../routes/package.php');
+        });
+        require base_path('not/a/route/file.php');
+    }
+}
+"#;
+    let ns = |s: &str| Some(s.to_string());
+    assert_eq!(
+        mounts(provider),
+        vec![
+            ("routes/api.php".to_string(), true, "api".to_string(), ns("App\\Http\\Controllers\\Api")),
+            ("routes/web.php".to_string(), true, String::new(), ns("App\\Http\\Controllers")),
+            ("__DIR__/../../routes/extra.php".to_string(), false, String::new(), None),
+            ("__DIR__/../routes/package.php".to_string(), false, String::new(), ns("")),
+        ]
+    );
+    // Laravel 8+: no `$namespace` property, so no namespace.
+    let modern = r#"<?php
+class RouteServiceProvider extends ServiceProvider
+{
+    public function boot()
+    {
+        $this->routes(function () {
+            Route::middleware('api')->prefix('api')->namespace($this->namespace)->group(base_path('routes/api.php'));
+            Route::middleware('web')->group(base_path('routes/web.php'));
+        });
+    }
+}
+"#;
+    assert_eq!(
+        mounts(modern),
+        vec![
+            ("routes/api.php".to_string(), true, "api".to_string(), ns("")),
+            ("routes/web.php".to_string(), true, String::new(), ns("")),
+        ]
+    );
+    let bootstrap = r#"<?php
+return Application::configure(basePath: dirname(__DIR__))
+    ->withRouting(
+        web: [__DIR__.'/../routes/web.php', __DIR__.'/../routes/admin.php'],
+        api: __DIR__.'/../routes/api.php',
+        apiPrefix: 'api/v2',
+        health: '/up',
+    )->create();
+"#;
+    assert_eq!(
+        mounts(bootstrap),
+        vec![
+            ("__DIR__/../routes/web.php".to_string(), false, String::new(), ns("")),
+            ("__DIR__/../routes/admin.php".to_string(), false, String::new(), ns("")),
+            ("__DIR__/../routes/api.php".to_string(), false, "api/v2".to_string(), ns("")),
+        ]
+    );
+    // A route file's own includes; a file without routes mounts nothing.
+    let routes = r#"<?php
+Route::get('/', 'HomeController@index');
+require __DIR__ . '/auth.php';
+Route::prefix('admin')->group(function () {
+    require __DIR__ . '/admin.php';
+});
+"#;
+    assert_eq!(
+        mounts(routes),
+        vec![
+            ("__DIR__/auth.php".to_string(), false, String::new(), ns("")),
+            ("__DIR__/admin.php".to_string(), false, "admin".to_string(), ns("")),
+        ]
+    );
+    assert!(mounts("<?php\nrequire __DIR__ . '/vendor/autoload.php';\n").is_empty());
+}
+
+#[test]
+fn lumen_router_groups() {
+    let src = r#"<?php
+$router->group(['prefix' => 'api', 'namespace' => 'Api'], function () use ($router) {
+    $router->get('/users', 'UserController@index');
+});
+$app->router->group(['namespace' => 'App\Http\Controllers'], function ($router) {
+    require __DIR__ . '/../routes/web.php';
+});
+"#;
+    assert_eq!(handlers(src), handler_rows(&[("GET /api/users", "Api\\UserController::index", true)]));
+    assert_eq!(
+        mounts(src),
+        vec![(
+            "__DIR__/../routes/web.php".to_string(),
+            false,
+            String::new(),
+            Some("App\\Http\\Controllers".to_string())
+        )]
+    );
+}

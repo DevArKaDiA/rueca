@@ -276,3 +276,316 @@ fn php_and_python_do_not_cross() {
     let run = g.id("tools.promote.run");
     assert!(!out.graph.edges.iter().any(|e| e.src == run && e.kind == EdgeKind::Calls));
 }
+
+// ---------------------------------------------------------------------------
+// Laravel routes → controllers
+// ---------------------------------------------------------------------------
+
+fn sources(files: &[(&str, &str)]) -> ResolveOutput {
+    build(files.iter().map(|(p, s)| (p.to_string(), s.as_bytes().to_vec())).collect())
+}
+
+/// `(key, node qualified name, declaring path)` of the provider rows,
+/// sorted.
+fn routes(g: &ResolvedGraph) -> Vec<(String, String, String)> {
+    let mut rows: Vec<_> = g
+        .contracts
+        .iter()
+        .filter(|r| r.side == rueca_model::ContractSide::Provides)
+        .map(|r| {
+            (r.key.clone(), g.nodes[r.node as usize].qualified_name.clone(), g.files[r.file as usize].path.clone())
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+fn route_rows(v: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
+    v.iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).collect()
+}
+
+const COMPOSER: &str = r#"{"autoload": {"psr-4": {"App\\": "app/"}}}"#;
+
+/// Laravel ≤ 7 in a subdirectory: string actions under the provider's
+/// namespace, `routes/api.php` under its `api` prefix.
+#[test]
+fn laravel_string_actions_through_the_route_service_provider() {
+    let out = sources(&[
+        ("backend/composer.json", COMPOSER),
+        (
+            "backend/app/Providers/RouteServiceProvider.php",
+            r#"<?php
+namespace App\Providers;
+
+use Illuminate\Foundation\Support\Providers\RouteServiceProvider as ServiceProvider;
+use Illuminate\Support\Facades\Route;
+
+class RouteServiceProvider extends ServiceProvider
+{
+    protected $namespace = 'App\Http\Controllers';
+
+    public function map()
+    {
+        Route::prefix('api')->middleware('api')->namespace($this->namespace)->group(base_path('routes/api.php'));
+        Route::middleware('web')->namespace($this->namespace)->group(base_path('routes/web.php'));
+    }
+}
+"#,
+        ),
+        (
+            "backend/routes/api.php",
+            r#"<?php
+Route::get('/zip', 'Api\StateController@zip');
+Route::namespace('Admin')->prefix('admin')->group(function () {
+    Route::resource('users', 'UserController')->only(['index', 'destroy']);
+});
+Route::get('/ping', function () { return 'pong'; });
+Route::get('/gone', 'Api\MissingController@index');
+"#,
+        ),
+        (
+            "backend/routes/web.php",
+            r#"<?php
+Route::get('/', 'HomeController@index');
+Route::get('/login', 'Auth\LoginController@showLoginForm');
+Route::prefix('x')->group(function () {
+    require __DIR__ . '/extra.php';
+});
+"#,
+        ),
+        ("backend/routes/extra.php", "<?php\nRoute::get('/deep', 'HomeController@deep');\n"),
+        (
+            "backend/app/Http/Controllers/Controller.php",
+            "<?php\nnamespace App\\Http\\Controllers;\nclass Controller { public function deep() {} }\n",
+        ),
+        (
+            "backend/app/Http/Controllers/HomeController.php",
+            "<?php\nnamespace App\\Http\\Controllers;\nclass HomeController extends Controller { public function index() {} }\n",
+        ),
+        (
+            "backend/app/Http/Controllers/Api/StateController.php",
+            "<?php\nnamespace App\\Http\\Controllers\\Api;\nclass StateController { public function zip() {} }\n",
+        ),
+        (
+            "backend/app/Http/Controllers/Admin/UserController.php",
+            "<?php\nnamespace App\\Http\\Controllers\\Admin;\nclass UserController { public function index() {} public function destroy($id) {} }\n",
+        ),
+        (
+            "backend/app/Http/Controllers/Auth/LoginController.php",
+            "<?php\nnamespace App\\Http\\Controllers\\Auth;\nuse Illuminate\\Foundation\\Auth\\AuthenticatesUsers;\nclass LoginController { use AuthenticatesUsers; }\n",
+        ),
+        (
+            "backend/app/Services/Zips.php",
+            r#"<?php
+namespace App\Services;
+
+use Illuminate\Support\Facades\Http;
+
+class Zips
+{
+    public function find($base)
+    {
+        return Http::get("{$base}/api/zip");
+    }
+}
+"#,
+        ),
+    ]);
+    let g = G(&out.graph);
+    let c = "App\\Http\\Controllers";
+    assert_eq!(
+        routes(&out.graph),
+        route_rows(&[
+            ("DELETE /api/admin/users/{}", &format!("{c}\\Admin\\UserController::destroy"), "backend/routes/api.php"),
+            ("GET /", &format!("{c}\\HomeController::index"), "backend/routes/web.php"),
+            ("GET /api/admin/users", &format!("{c}\\Admin\\UserController::index"), "backend/routes/api.php"),
+            // A class that does not exist: the row stays on the route file.
+            ("GET /api/gone", "backend/routes/api.php", "backend/routes/api.php"),
+            ("GET /api/ping", "backend/routes/api.php", "backend/routes/api.php"),
+            ("GET /api/zip", &format!("{c}\\Api\\StateController::zip"), "backend/routes/api.php"),
+            // A method from a vendor trait: the controller class.
+            ("GET /login", &format!("{c}\\Auth\\LoginController"), "backend/routes/web.php"),
+            // An inherited action, in a file a route file includes in a group.
+            ("GET /x/deep", &format!("{c}\\Controller::deep"), "backend/routes/extra.php"),
+        ])
+    );
+    // The route declaration references its handler; the client calls it.
+    let zip = g.id(&format!("{c}\\Api\\StateController::zip"));
+    let api = g.file("backend/routes/api.php");
+    assert_eq!(g.find(api, zip, EdgeKind::References), Some((Strategy::Contract, 0.9)));
+    g.has(
+        "App\\Services\\Zips::find",
+        &format!("{c}\\Api\\StateController::zip"),
+        EdgeKind::Calls,
+        Strategy::Contract,
+        0.9,
+    );
+}
+
+/// Laravel 11: `withRouting`, array actions, invokable controllers,
+/// controller groups and resources.
+#[test]
+fn laravel_array_actions_through_bootstrap_routing() {
+    let out = sources(&[
+        ("composer.json", COMPOSER),
+        (
+            "bootstrap/app.php",
+            r#"<?php
+use Illuminate\Foundation\Application;
+
+return Application::configure(basePath: dirname(__DIR__))
+    ->withRouting(web: __DIR__.'/../routes/web.php', api: __DIR__.'/../routes/api.php', apiPrefix: 'api/v2')
+    ->create();
+"#,
+        ),
+        (
+            "routes/api.php",
+            r#"<?php
+use App\Http\Controllers\PhotoController;
+use App\Http\Controllers\ShowDashboard;
+use Illuminate\Support\Facades\Route;
+
+Route::get('/dashboard', ShowDashboard::class);
+Route::apiResource('photos', PhotoController::class)->except(['update', 'destroy']);
+Route::controller(PhotoController::class)->prefix('photos')->group(function () {
+    Route::post('/{photo}/publish', 'publish');
+});
+Route::match(['put', 'patch'], '/photos/{photo}/tags', [PhotoController::class, 'tags']);
+Route::get('/legacy', 'App\Http\Controllers\PhotoController@index');
+"#,
+        ),
+        ("routes/web.php", "<?php\nRoute::get('/', [\\App\\Http\\Controllers\\ShowDashboard::class, '__invoke']);\n"),
+        (
+            "app/Http/Controllers/ShowDashboard.php",
+            "<?php\nnamespace App\\Http\\Controllers;\nclass ShowDashboard { public function __invoke() {} }\n",
+        ),
+        (
+            "app/Http/Controllers/PhotoController.php",
+            r#"<?php
+namespace App\Http\Controllers;
+
+class PhotoController
+{
+    public function index() {}
+    public function store() {}
+    public function show($photo) {}
+    public function publish($photo) {}
+    public function tags($photo) {}
+}
+"#,
+        ),
+    ]);
+    let (photo, dash) = ("App\\Http\\Controllers\\PhotoController", "App\\Http\\Controllers\\ShowDashboard::__invoke");
+    assert_eq!(
+        routes(&out.graph),
+        route_rows(&[
+            ("GET /", dash, "routes/web.php"),
+            ("GET /api/v2/dashboard", dash, "routes/api.php"),
+            ("GET /api/v2/legacy", &format!("{photo}::index"), "routes/api.php"),
+            ("GET /api/v2/photos", &format!("{photo}::index"), "routes/api.php"),
+            ("GET /api/v2/photos/{}", &format!("{photo}::show"), "routes/api.php"),
+            ("PATCH /api/v2/photos/{}/tags", &format!("{photo}::tags"), "routes/api.php"),
+            ("POST /api/v2/photos", &format!("{photo}::store"), "routes/api.php"),
+            ("POST /api/v2/photos/{}/publish", &format!("{photo}::publish"), "routes/api.php"),
+            ("PUT /api/v2/photos/{}/tags", &format!("{photo}::tags"), "routes/api.php"),
+        ])
+    );
+}
+
+/// A route file nothing mounts (the provider is not literal): `/api` for
+/// `routes/api.php`, and a relative action only when one class ends with it.
+#[test]
+fn laravel_unmounted_route_files() {
+    let controller =
+        |ns: &str| format!("<?php\nnamespace {ns};\nclass StateController {{ public function zip() {{}} }}\n");
+    let api = "<?php\nRoute::get('/zip', 'Api\\StateController@zip');\nRoute::get('/twice', 'StateController@zip');\n";
+    let out = sources(&[
+        ("composer.json", COMPOSER),
+        ("routes/api.php", api),
+        ("routes/web.php", "<?php\nRoute::get('/zip', 'Api\\StateController@zip');\n"),
+        ("app/Http/Controllers/Api/StateController.php", &controller("App\\Http\\Controllers\\Api")),
+        ("app/Http/Controllers/Web/StateController.php", &controller("App\\Http\\Controllers\\Web")),
+    ]);
+    let zip = "App\\Http\\Controllers\\Api\\StateController::zip";
+    assert_eq!(
+        routes(&out.graph),
+        route_rows(&[
+            // `StateController` alone names two classes: no handler.
+            ("GET /api/twice", "routes/api.php", "routes/api.php"),
+            ("GET /api/zip", zip, "routes/api.php"),
+            ("GET /zip", zip, "routes/web.php"),
+        ])
+    );
+}
+
+/// The receiver typing and outcomes this suite adds: a property assigned
+/// from a typed constructor parameter, a typed property of a base class in
+/// another file, container calls, vendor helpers and vendor classes.
+#[test]
+fn laravel_receivers_and_vendor_names() {
+    let out = sources(&[
+        ("composer.json", COMPOSER),
+        (
+            "app/Repos/PageRepo.php",
+            "<?php\nnamespace App\\Repos;\nclass PageRepo { public function getBySlug($s) {} public function save() {} }\n",
+        ),
+        ("app/Http/Request.php", "<?php\nnamespace App\\Http;\nclass Request { public function input() {} }\n"),
+        (
+            "app/Http/Controllers/Controller.php",
+            "<?php\nnamespace App\\Http\\Controllers;\nuse App\\Repos\\PageRepo;\nabstract class Controller { protected PageRepo $pages; protected $untyped; }\n",
+        ),
+        (
+            "app/Http/Controllers/PageController.php",
+            r#"<?php
+namespace App\Http\Controllers;
+
+use App\Repos\PageRepo;
+use Illuminate\Http\Request;
+
+class PageController extends Controller
+{
+    protected $repo;
+
+    public function __construct(PageRepo $repo)
+    {
+        $this->repo = $repo;
+    }
+
+    public function show(Request $request)
+    {
+        $this->repo->getBySlug($request->input('slug'));
+        $this->pages->save();
+        $this->untyped->save();
+        app(PageRepo::class)->getBySlug('a');
+        app()->make(PageRepo::class)->save();
+        return view('page', ['title' => trans('page.title')]);
+    }
+}
+"#,
+        ),
+    ]);
+    let g = G(&out.graph);
+    let show = "App\\Http\\Controllers\\PageController::show";
+    g.has(show, "App\\Repos\\PageRepo::getBySlug", EdgeKind::Calls, Strategy::TypeResolved, 0.85);
+    g.has(show, "App\\Repos\\PageRepo::save", EdgeKind::Calls, Strategy::TypeResolved, 0.85);
+    // `Illuminate\Http\Request` is not the project's `App\Http\Request`.
+    let (s, input) = (g.id(show), g.id("App\\Http\\Request::input"));
+    assert_eq!(g.find(s, input, EdgeKind::Calls), None);
+    let controller = g.file("app/Http/Controllers/PageController.php");
+    assert_eq!(g.find(controller, g.file("app/Http/Request.php"), EdgeKind::Imports), None);
+    // `view()` / `trans()` / `app()` (vendor helpers) and
+    // `$request->input()` are outside the project; `$this->untyped->save()`
+    // resolves by its unique name; only `->make()` on what `app()` returns
+    // stays unresolved.
+    let s = &out.stats;
+    assert_eq!(s.references_external, 6, "{s:?}");
+    let unresolved = s.references_total - s.references_resolved - s.references_external - s.references_builtin;
+    assert_eq!(unresolved, 1, "{s:?}");
+}
+
+/// `/api` is Laravel's default: a Slim `routes/api.php` keeps its paths.
+#[test]
+fn slim_routes_api_file_keeps_its_paths() {
+    let out = sources(&[("routes/api.php", "<?php\n$app->get('/ping', function ($request, $response) {});\n")]);
+    assert_eq!(routes(&out.graph), route_rows(&[("GET /ping", "routes/api.php", "routes/api.php")]));
+}

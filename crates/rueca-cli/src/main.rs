@@ -555,7 +555,18 @@ fn print_index_details(report: &rueca_index::IndexReport) {
         report.files_total, report.files_extracted, report.files_skipped, report.facts_cache_hits
     );
     println!("  graph:      {} nodes, {} edges", s.node_count, s.edge_count);
-    println!("  references: {}/{} resolved ({pct:.1}%)", report.references_resolved, report.references_total);
+    // Outside the project (vendor code, the standard library) there is
+    // nothing to link to: said apart from what stayed unresolved.
+    let outside = report.references_external + report.references_builtin;
+    println!(
+        "  references: {}/{} resolved ({pct:.1}%), {} outside the project ({} external, {} builtin), {} unresolved",
+        report.references_resolved,
+        report.references_total,
+        outside,
+        report.references_external,
+        report.references_builtin,
+        report.references_total.saturating_sub(report.references_resolved + outside)
+    );
     println!("  segment:    {} ({}) in {} ms", s.id, human_bytes(s.bytes), report.duration_ms);
     if let Some(v) = &report.vectors {
         println!(

@@ -3161,5 +3161,6 @@ pub(crate) fn extract(source: &[u8], language: Language, budget: &Budget) -> Res
         parse_errors,
         line_count: line_count(source),
         contracts: Vec::new(),
+        mounts: Vec::new(),
     })
 }
