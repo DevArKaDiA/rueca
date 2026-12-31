@@ -122,7 +122,7 @@ impl AppState {
             Role::Query => None,
             Role::Indexer | Role::All => {
                 let org = indexer_org(&config, storage.as_ref())?;
-                Some(Arc::new(Indexer::new(&config, storage.clone(), &org, metrics.clone())?))
+                Some(Arc::new(Indexer::new(&config, storage.clone(), &org, metrics.clone(), role)?))
             }
         };
         let webhooks = match role {

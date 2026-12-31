@@ -31,6 +31,11 @@ tracing.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
+[target.'cfg(unix)'.dependencies]
+# SIGINT / SIGTERM during `rueca index --embed`: finish the batch in
+# flight and mark the progress record (RFC 0007 §18.4).
+signal-hook = { version = "0.3.18", default-features = false }
+
 [features]
 default = ["service", "embeddings"]
 # `rueca serve` (RFC 0008): MCP over HTTP from a service store. Off, the

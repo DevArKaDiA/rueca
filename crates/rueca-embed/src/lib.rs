@@ -41,6 +41,7 @@
 //! vector is stored.
 
 pub mod backend;
+pub mod budget;
 pub mod cache;
 pub mod config;
 #[cfg(feature = "embeddings")]
@@ -111,7 +112,8 @@ pub struct EmbedOptions {
     pub query_max_tokens: Option<usize>,
     /// Tokens per batch (raised to `max_tokens` when smaller).
     pub batch_tokens: usize,
-    /// Worker threads; `None` uses the physical cores.
+    /// Worker threads; `None` uses every usable core
+    /// ([`budget::Cores::usable`]).
     pub threads: Option<usize>,
     /// Run on the CPU even when a GPU backend is compiled in.
     pub cpu: bool,

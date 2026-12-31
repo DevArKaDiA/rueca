@@ -6,13 +6,17 @@
   vector cache, `vectors.*` components, `search_symbols` `mode` and
   `retrieval`, the bench's hybrid arm). The owner's decisions of
   2026-11-24 (§0) set the defaults; phases 2–3 are follow-ups (§12).
-  The CPU-first amendment (§0.1, §18) is design only
+  Of the CPU-first amendment (§0.1, §18), **PR A of §18.9 is
+  implemented** (thread budget, priority, CPU query embedder, resumable
+  progress with an ETA, `retrieval.coverage`, publication that keeps
+  existing vectors); PRs B–D are design only
 - **Created:** 2026-11-16
-- **Updated:** 2026-12-26
+- **Updated:** 2026-12-27
 - **Amended:** 2026-12-26 — CPU first and GPU optional, a core reserve for
   the query path, resumable indexing with an ETA and visible coverage, a
   model registry chosen by environment (§0.1, §18); 2026-12-27 — the
-  owner's answers to §18.10, and the Jina code embedders (§18.5)
+  owner's answers to §18.10, and the Jina code embedders (§18.5); PR A
+  implemented, with its measurements and what it changed in §18 (§18.11)
 - **Depends on:** [RFC 0001](0001-architecture.md) (§8 storage, §11 query engine), [RFC 0004](0004-quality-and-benchmark.md) (metrics,
   calibration split), [RFC 0005](0005-agent-responses.md) (envelope), [RFC 0006](0006-org-graph.md) (org index, routing)
 - **Amends:** [RFC 0001](0001-architecture.md) §8.1 item 5, §11.3, §19 open question 3; [RFC 0002](0002-building-blocks.md) §2
@@ -601,6 +605,7 @@ validated against the node count; `SegmentMeta` unchanged.
 | `vectors.keys` | `[[u8; 32]; V]` vector keys |
 | `vectors.scale` | `[f32; V]` per-row int8 scale |
 | `vectors.data` | `[i8; V × d]`, 8-byte aligned (`add_pod`) |
+| `vectors.missing` | `[u32; M]` node ids that can have a vector and have none yet, sorted; only in a partly covered segment (§18.4) |
 | `vectors.hnsw` | optional `usearch` index (§6.4) |
 
 ### 6.2 Encoding: int8, rescored from f16
@@ -1417,8 +1422,9 @@ All consulted on 2026-11-16, except the revision's, consulted on
 ## 18. CPU-first runtime and model registry (amendment, 2026-12-26)
 
 The owner's four decisions are in §0.1. This section is the design that
-implements them; nothing here is built yet. Code references are to `main`
-at `c4fa4ae`. "On a branch" means implemented on `feat/semantic-search-next`
+implements them. **PR A of §18.9 is implemented**; §18.11 records what it
+measured and where it changed this text. PRs B, C and D are not built.
+Code references are to `main` at `c4fa4ae`, before PR A. "On a branch" means implemented on `feat/semantic-search-next`
 or `feat/semantic-static`, not merged; those branches forked before phase 1
 was squashed into `main`, so their pieces are ported, not merged.
 
@@ -1448,7 +1454,9 @@ the implemented layout.
 - **Bulk indexing may use an accelerator**: `RUECA_EMBED_BACKEND` =
   `auto` (default: the GPU backend of the build if it initializes, else
   CPU), `cpu`, `metal`, `cuda`, `vulkan`. Asking for a backend the build
-  lacks is an error naming the Cargo feature.
+  lacks is an error naming the Cargo feature. *(PR A implements `auto` and
+  `cpu`, which its CPU measurements on Apple silicon need; the named GPU
+  backends come with PR B.)*
 - **Query-time embedding runs on the CPU by default**, in every build:
   one query is one short forward pass (§8.4). A GPU busy with a bulk job
   never delays an answer, and a replica needs no GPU.
@@ -1503,9 +1511,9 @@ efficiency cores hurt the same way)*; `RUECA_EMBED_THREADS` is the override.
 |---|---|---|
 | `RUECA_EMBED_THREADS` | Threads of bulk embedding. Set: used as given (a warning above `usable`); the reserve is not subtracted | unset: the formula |
 | `RUECA_EMBED_RESERVE_CORES` | Cores bulk embedding leaves free | by context, below |
-| `RUECA_EMBED_QUERY_THREADS` | Threads of the query-time embedder | `min(4, usable)` *(default, tuned in PR A)* |
+| `RUECA_EMBED_QUERY_THREADS` | Threads of the query-time embedder | `min(4, usable)` *(measured in PR A, §18.11)* |
 | `RUECA_EMBED_QUERY_BACKEND` | Backend of the query-time embedder: `cpu` or `auto` (§18.2) | `cpu` |
-| `RUECA_EMBED_NICE` | Niceness added to the bulk embedding process; `0` disables | `10` |
+| `RUECA_EMBED_NICE` | Niceness added to the bulk embedding process; `0` disables | `10` (`0` for `rueca embed`, a measurement tool) |
 
 | Context | Reserve | Why |
 |---|---:|---|
@@ -1518,7 +1526,10 @@ efficiency cores hurt the same way)*; `RUECA_EMBED_THREADS` is the override.
 
 `[indexing.embed]` in `rueca-service.toml` and `[retrieval]` in
 `rueca.toml` take the same keys (`threads`, `reserve_cores`,
-`query_threads`, `query_backend`, `nice`); precedence is §8.3's.
+`query_threads`, `query_backend`, `nice`, and `backend`); precedence is
+§8.3's. *(PR A reads `[retrieval]`; `[indexing.embed]` comes with PR D,
+when service mode embeds. Until then `--role all` takes its reserve for
+the rest of indexing from `RUECA_EMBED_RESERVE_CORES`.)*
 
 **Isolation of the query path.** Three mechanisms, all needed:
 
@@ -1537,9 +1548,11 @@ efficiency cores hurt the same way)*; `RUECA_EMBED_THREADS` is the override.
 
 - The weights are memory-mapped, so two CPU processes on one GGUF file
   share its pages *(unverified for `llama-cpp-2`'s default load mode)*.
-- On macOS only niceness is used, not a background QoS class, which would
-  move the threads to the efficiency cores *(unverified; PR A measures
-  it)*.
+- On macOS only niceness is used, not a QoS class (decided 2026-12-27 by
+  PR A's measurement, §18.11): niceness costs no throughput, a utility
+  class costs 80% of it, and a background class confines the threads to
+  the efficiency cores, where llama.cpp's spinning thread barrier
+  collapses.
 - **The rest of indexing** (decided 2026-12-27). In `--role all` the
   same reserve applies to extraction, resolution and the tantivy writer:
   `[indexing] threads = 0` means `usable − reserve` there, not every core
@@ -1560,7 +1573,8 @@ time-based, because batch composition is part of §9's determinism.
   or two indexers on one job, write the same keys; `append` skips a key the
   shard already holds.
 - `SIGINT` and `SIGTERM` finish the batch in flight, mark the progress
-  record `interrupted` and exit non-zero.
+  record `interrupted` and exit non-zero (status 130). A second signal, or
+  one outside the vectors pass, ends the process at once.
 - **Resume** is running the same command (or the job being leased again).
   It repeats the lexical index, which the facts cache makes cheap, then
   embeds only the misses.
@@ -1569,7 +1583,8 @@ time-based, because batch composition is part of §9's determinism.
 the best vectors that exist, then the target's":
 
 1. **Cold** (no vectors for this snapshot's predecessor): lexical first,
-   as today.
+   as today. A first embed that was interrupted and is resumed is still
+   cold: its predecessor is the lexical segment.
 2. **Same model, code changed**: the first publication carries the cached
    vectors of the unchanged symbols instead of none. Queries stay hybrid;
    the new symbols rank by the lexical-only rule until the final
@@ -1578,14 +1593,19 @@ the best vectors that exist, then the target's":
 
 A segment still holds vectors of exactly one model key. A unit without a
 vector in a partly covered snapshot is scored `s = b̂ · prior · route`, the
-rule a member without vectors already gets (`hybrid.rs:248`, §10).
+rule a member without vectors already gets (`hybrid.rs:248`, §10). The
+segment names those units in `vectors.missing` (§6.1), so the rule never
+touches a symbol that cannot have a vector, and a fully covered segment is
+byte for byte what it was.
 
 **Progress record.** One JSON file per catalog entry being embedded,
 `<store>/progress/embed-<entry>.json`, replaced atomically (temporary
-file, rename) after every batch:
+file, rename) after every batch. `<entry>` is the first 16 hex digits of
+BLAKE3 of the entry's root, which is what identifies a catalog entry:
 
 ```json
-{"format": 1, "state": "running", "preset": "qwen3-0.6b-q8",
+{"format": 1, "state": "running", "root": "/src/app",
+ "preset": "qwen3-0.6b-q8",
  "model_key": "3f9a1c2b…", "backend": "cpu", "threads": 9,
  "units": {"total": 93210, "cached": 1024, "embedded": 4096},
  "tokens": {"done": 812330, "remaining_est": 17650000},
@@ -1596,7 +1616,8 @@ file, rename) after every batch:
 
 `state` is `running`, `interrupted`, `failed` (with `error`) or `done`. A
 `running` record whose process is gone and whose `updated_at` is older
-than 10 minutes *(default)* reads as `interrupted`.
+than 10 minutes *(default)* reads as `interrupted`. Indexing the entry
+without embedding removes its record.
 
 **Rate and ETA.**
 
@@ -1641,10 +1662,16 @@ than 10 minutes *(default)* reads as `interrupted`.
               "alpha": 0.5, "coverage": 0.962, "eta_s": 540}
 ```
 
-- `coverage`: over the selected snapshots, units that have a vector under
-  the model in `model` (the target model when the answer is lexical) ÷
-  units that can have one (§5.1), 3 significant digits. Omitted when it is 1, and when no selected snapshot has embedding
-  enabled (a plain lexical store answers `{"mode": "lexical"}` as today).
+- `coverage`: over the selected snapshots that have embedding enabled,
+  units that have a vector under the model in `model` (the target model
+  when the answer is lexical) ÷ units that can have one (§5.1), 3
+  significant digits, never rounded up to 1. Omitted when it is 1, and
+  when no selected snapshot has embedding enabled (a plain lexical store
+  answers `{"mode": "lexical"}` as today). A snapshot has embedding
+  enabled when the answer uses its vectors or it has a progress record
+  that is not `done`; one with neither is a lexical snapshot, named in
+  `retrieval.lexical` as before. An explicit `mode: "lexical"` reports
+  neither field.
 - `eta_s`: seconds until coverage is complete, when a local progress
   record says so. Omitted in service mode, where the replica reads
   published snapshots only; operators read `/status`.
@@ -1889,8 +1916,8 @@ Per preset, the bench reports; it gates only what the project controls.
 
 | PR | Delivers | Acceptance |
 |---|---|---|
-| A. Budget, progress, coverage | `usable` with the container quota; `RUECA_EMBED_THREADS`, `_RESERVE_CORES`, `_QUERY_THREADS`, `_QUERY_BACKEND`, `_NICE`; the reserve for the rest of indexing in `--role all`; the CPU query embedder; the progress record, the terminal line, `rueca status`; `retrieval.coverage` and `eta_s`; publication rule 2 of §18.4; signal handling | The budget table as unit tests over injected core counts; a run killed mid-way resumes and embeds only what was missing (test, counting embed calls); §18.8's latency-under-load floor; after a one-file change queries stay hybrid (test); ETA error and the partial-coverage rows reported |
-| B. Registry | Encoder presets ported from the branches as `measured` (pooling and prefix per preset); the Jina candidates measured; roles and tiers in `rueca models list`; `RUECA_EMBED_MODEL`, `RUECA_MODELS_FILE`; `rueca models import`; switching (§18.5) and `rueca vectors gc`; `RUECA_EMBED_BACKEND` | A preset change keeps answers hybrid under the old `model` until the flip (test); no segment holds two model keys (test); an interrupted switch resumes; every validation error has a test; per-preset bench rows published |
+| A. Budget, progress, coverage — **implemented** (§18.11) | `usable` with the container quota; `RUECA_EMBED_THREADS`, `_RESERVE_CORES`, `_QUERY_THREADS`, `_QUERY_BACKEND`, `_NICE`, and `RUECA_EMBED_BACKEND` = `auto` / `cpu`; the reserve for the rest of indexing in `--role all`; the CPU query embedder; the progress record, the terminal line, `rueca status`; `retrieval.coverage` and `eta_s`; publication rule 2 of §18.4; signal handling | The budget table as unit tests over injected core counts; a run killed mid-way resumes and embeds only what was missing (test, counting embed calls); §18.8's latency-under-load floor; after a one-file change queries stay hybrid (test); ETA error reported |
+| B. Registry | Encoder presets ported from the branches as `measured` (pooling and prefix per preset); the Jina candidates measured; roles and tiers in `rueca models list`; `RUECA_EMBED_MODEL`, `RUECA_MODELS_FILE`; `rueca models import`; switching (§18.5) and `rueca vectors gc`; the named GPU backends of `RUECA_EMBED_BACKEND`; §18.8's partial-coverage rows | A preset change keeps answers hybrid under the old `model` until the flip (test); no segment holds two model keys (test); an interrupted switch resumes; every validation error has a test; per-preset bench rows published; the partial-coverage rows reported |
 | C. Rerankers and endpoints | The reranker stage ported from the branch, off by default; `RUECA_RERANK*`; accelerator and reranker endpoints with the probe; `allow_remote`; the `vulkan` feature, source builds only, no CI job | With the reranker off, answers are byte-equal to before; reranker p95 on a CPU reported; the probe refuses a server with other weights (test against a mock); an endpoint without `allow_remote` is refused (test) |
 | D. Service mode | RFC 0008 §7.11 as amended: CPU `embed` jobs in their own slot, stall timeout, chunk objects, progress in the job, `/status` and metrics, query-only replicas, the organization flip | A CPU-only `all` deployment embeds the organization suite while lexical p95 ≤ 100 ms and push → queryable p95 ≤ 5 min hold; an indexer killed mid-job loses at most one checkpoint and another resumes (test); `/status` shows the ETA |
 
@@ -1899,7 +1926,8 @@ API or cannot be resumed. D needs A and B. C is independent of D.
 
 ### 18.10 Open questions
 
-Eight were decided by the owner on 2026-12-27; one stays open.
+Eight were decided by the owner on 2026-12-27; the other, question 8
+(the priority mechanism on macOS), by PR A's measurement the same day.
 
 1. ~~**Queries on Apple silicon:** CPU always, or an opt-in GPU path?~~
    Decided (§18.2): `RUECA_EMBED_QUERY_BACKEND`, default `cpu`; `auto` is
@@ -1919,10 +1947,89 @@ Eight were decided by the owner on 2026-12-27; one stays open.
    writer.
 7. ~~**Vulkan:** worth a CI job?~~ Decided (§18.2): a source-build
    feature only, with no CI job for now.
-8. **Priority on macOS.** Niceness against a QoS class (§18.3). Open;
-   owned by PR A, decided by its measurement.
+8. ~~**Priority on macOS.** Niceness against a QoS class (§18.3).~~
+   Decided 2026-12-27 by PR A's measurement (§18.11): niceness only.
 9. ~~**Non-commercial models as compiled-in presets.**~~ Decided
    (2026-12-27): no. RFC 0002 §2 stands: the project ships and recommends
    no CC-BY-NC preset. The Jina code embedders stay reachable only as
    custom models (`RUECA_EMBED_MODEL`, §18.5), on the deployer's own
    licence terms.
+
+### 18.11 PR A as built (2026-12-27)
+
+PR A of §18.9 is implemented. Where the code forced a change to §18, the
+text above was amended in the same pull request; this section lists those
+changes and the measurements PR A owed. `docs/decisions.md` (2026-12-27)
+has the full tables.
+
+**What exists.**
+
+| Piece | Where |
+|---|---|
+| `usable`, the budget table, the variables and `[retrieval]` keys, `setpriority` | `crates/rueca-embed/src/budget.rs` |
+| The CPU query embedder with its own threads | `PresetQueryLoader`, `crates/rueca-query/src/hybrid.rs` |
+| The progress record | `crates/rueca-segment/src/progress.rs` |
+| Rate, remaining tokens, ETA | `crates/rueca-index/src/vectors/progress.rs` |
+| Publication rule 2, interruption, resuming | `crates/rueca-index/src/vectors/mod.rs`, `publish` in `crates/rueca-index/src/lib.rs` |
+| `vectors.missing` | `crates/rueca-segment/src/vectors.rs` |
+| `retrieval.coverage`, `retrieval.eta_s`, the per-symbol lexical rule | `crates/rueca-query/src/hybrid.rs` |
+| The terminal line, `rueca status`, SIGINT / SIGTERM | `crates/rueca-cli/src/progress.rs` |
+| The reserve for the rest of indexing in `--role all` | `shared_machine_threads`, `crates/rueca-serve/src/indexer.rs` |
+| The latency-under-load measurement | `bench/scripts/embed_load.py` |
+
+**Changes to the design, and why.**
+
+1. **`vectors.missing`** (§6.1, §18.4). The reader cannot tell a symbol
+   waiting for its vector from one that never gets one (a constant) without
+   the indexer's label rules. The segment lists the former; the lexical-only
+   rule applies to exactly those, and complete snapshots rank as before.
+2. **Coverage is over the snapshots embedding is enabled for** (§18.4),
+   for the same reason: a segment without vectors does not say how many
+   of its symbols could have one.
+3. **`RUECA_EMBED_BACKEND=auto|cpu` moved from PR B to PR A** (§18.2): the
+   CPU measurements below need it on Apple silicon.
+4. **`rueca embed` adds no niceness by default** (§18.3): it measures.
+5. **The partial-coverage quality rows moved to PR B** (§18.9): they need a
+   masking arm in the bench's S1 runs, and their consumer is §18.5's
+   switch threshold.
+6. **`/status`, metrics and `[indexing.embed]` stay in PR D**: service
+   mode does not embed yet. `rueca mcp` does not either; its reserve of 2
+   is in the table and unused.
+
+**Measurements.** Apple M4 Pro (10 performance and 4 efficiency cores),
+48 GB, macOS 26.4.1, release build, `qwen3-0.6b-q8`, Rueca's repository
+(15,951 symbols, 2.39 M tokens) served and a second checkout embedded cold.
+
+- **Priority on macOS** (§18.10, question 8): bulk alone, CPU, 9 threads:
+  1,395 tokens/s at niceness 0, 1,455 at 10, 1,462–1,477 at 11–19; 291
+  under a utility QoS class; under a background class no batch in 348 s.
+  **Niceness only.**
+- **Latency under load** (§18.8's floor: hybrid p95 ≤ 300 ms, lexical ≤
+  100 ms), defaults, calls back to back:
+
+  | Bulk job | Hybrid idle p50 / p95 | Hybrid loaded p50 / p95 / max | Lexical loaded p95 |
+  |---|---:|---:|---:|
+  | CPU, 9 threads, niceness 10 | 60 / 68 ms | 84 / 112 / 165 ms | 1.0 ms |
+  | Metal (the default on Apple silicon) | 59 / 64 ms | 66 / 73 / 87 ms | 0.7 ms |
+
+  Without the reserve (10 threads) the loaded hybrid p95 is 129 ms.
+- **Query threads**: loaded hybrid p95 with 1 / 2 / 4 / 8 threads is 212 /
+  130 / 112 / 213 ms (idle p50 160 / 92 / 60 / 42 ms). The default stays
+  `min(4, usable)`.
+- **ETA error**, a cold embed of the served repository, the ETA shown
+  when coverage passed 11 / 26 / 51 / 75% against the real remaining time:
+  1.2 / 0.9 / 1.0 / 1.2% on Metal (9 min 08 s). On the CPU (31 min 42 s)
+  15 / 17 / 24 / 38%: the rate held 1,449–1,455 tokens/s and every ETA
+  from 6% to 80% coverage named the same finish within 13 s, then macOS
+  throttled the process tree (below) and the rest took about 250 s more.
+- **Cross-backend** (§9; the default on Apple silicon is now Metal
+  documents searched with a CPU query vector): over 300 functions and 30
+  questions, the cosine between a text's Metal and CPU vectors is ≥
+  0.9994, and the top-10 overlap of a CPU query against a Metal query is
+  0.973 on average, 0.9 at worst.
+- **A hazard outside Rueca's control**: when macOS moves the process tree
+  to its background band (an App Nap of the application that started it),
+  every thread runs on the efficiency cores and llama.cpp's spinning
+  thread barrier collapses with more threads than cores there; a hybrid
+  query took 5 to 13 s. Calls in that state are reported apart by the
+  bench script and excluded from the rows above.

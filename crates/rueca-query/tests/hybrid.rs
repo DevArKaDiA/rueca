@@ -226,3 +226,121 @@ fn organization_with_a_lexical_member() {
     assert!(!names(&s).contains(&"settings_where_read".to_string()));
     assert!(s["retrieval"]["warnings"][0].as_str().unwrap().contains("local/other"));
 }
+
+/// An index loader whose model fails: the run stops after its first
+/// publication, which is what queries see while a bulk embed is running.
+struct StuckLoader;
+
+impl EmbedderLoader for StuckLoader {
+    fn describe(&self, cfg: &EmbedConfig) -> anyhow::Result<ModelMeta> {
+        IndexLoader.describe(cfg)
+    }
+    fn check(&self, _: &EmbedConfig) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn load(&self, _: &EmbedConfig) -> anyhow::Result<Box<dyn Embedder>> {
+        anyhow::bail!("the model is still embedding")
+    }
+}
+
+fn index_stuck(root: &Path, store: &Path) {
+    let cfg = EmbedConfig { preset: "hashing".into(), ..EmbedConfig::default() };
+    let opts = IndexOptions {
+        root: root.to_path_buf(),
+        store: store.to_path_buf(),
+        embed: Some(cfg),
+        ..IndexOptions::default()
+    };
+    assert!(index_worktree_with_embedder(&opts, &[], &StuckLoader).is_err());
+}
+
+/// The progress record of `root`, rewritten as a pass that is still
+/// running in this process with an ETA.
+fn running(store: &Path, root: &Path, eta_s: u64) {
+    use rueca_segment::progress::{EmbedState, read_progress, unix_now, write_progress};
+    let mut p = read_progress(store, &root.to_string_lossy()).expect("progress record");
+    p.state = EmbedState::Running;
+    p.error = None;
+    p.eta_s = Some(eta_s);
+    p.updated_at = unix_now();
+    p.pid = std::process::id();
+    write_progress(store, &p).unwrap();
+}
+
+/// After a one-file change queries stay hybrid on the vectors that exist
+/// (RFC 0007 §18.4): the answer reports its coverage, the changed symbols
+/// rank by the lexical rule, and nothing changes once coverage is complete.
+#[test]
+fn a_changed_file_keeps_queries_hybrid_with_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let (root, store) = (base.join("app"), base.join("store"));
+    app(&root);
+    index(&root, &store, true);
+    let search = |args: Value| {
+        let mut args = args;
+        args["scores"] = json!(true);
+        engine(&store, &root, true).call("search_symbols", args).unwrap()
+    };
+    let full = search(json!({"query": QUESTION, "limit": 5}));
+    assert_eq!(full["retrieval"]["mode"], "hybrid");
+    assert!(full["retrieval"].get("coverage").is_none() && full["retrieval"].get("eta_s").is_none());
+
+    // One file changes; its two new symbols are being embedded.
+    write(
+        &root,
+        "app/math.py",
+        "def add(a, b):\n    return a + b\n\n\ndef parse_settings_file(path):\n    return path\n\n\ndef multiply(a, b):\n    return a * b\n",
+    );
+    index_stuck(&root, &store);
+    running(&store, &root, 540);
+    let part = search(json!({"query": QUESTION, "limit": 5}));
+    let r = &part["retrieval"];
+    // Still hybrid, under the same model: 5 of 7 symbols have a vector.
+    assert_eq!((&r["mode"], &r["model"], &r["alpha"]), (&json!("hybrid"), &full["retrieval"]["model"], &json!(0.5)));
+    assert_eq!((&r["coverage"], &r["eta_s"]), (&json!(0.714), &json!(540)), "{r}");
+    assert!(r.get("lexical").is_none(), "{r}");
+    // The symbol only the embedding finds is still found ...
+    assert!(rank_of(&part, "load_config").is_some_and(|x| x <= 5), "{:?}", names(&part));
+    // ... and a new symbol ranks by BM25 alone, the lexical-only rule.
+    assert_eq!(rank_of(&part, "parse_settings_file"), Some(1), "{:?}", names(&part));
+    // `semantic` is served over the vectors that exist, and says so.
+    let sem = search(json!({"query": QUESTION, "limit": 5, "mode": "semantic"}));
+    assert_eq!((&sem["retrieval"]["mode"], &sem["retrieval"]["coverage"]), (&json!("semantic"), &json!(0.714)));
+    assert_eq!(rank_of(&sem, "load_config"), Some(1));
+    assert_eq!(rank_of(&sem, "parse_settings_file"), None);
+    // An explicit `lexical` says nothing about vectors, as before.
+    let lex = search(json!({"query": QUESTION, "limit": 5, "mode": "lexical"}));
+    assert_eq!(lex["retrieval"], json!({"mode": "lexical"}));
+
+    // The embed finishes: complete coverage, no field.
+    index(&root, &store, true);
+    let done = search(json!({"query": QUESTION, "limit": 5}));
+    assert_eq!(done["retrieval"]["mode"], "hybrid");
+    assert!(done["retrieval"].get("coverage").is_none() && done["retrieval"].get("eta_s").is_none());
+}
+
+/// A lexical answer given while the first embed runs says how far it is;
+/// a store that never asked for vectors says nothing.
+#[test]
+fn a_first_embed_in_progress_is_reported_on_lexical_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let (root, store) = (base.join("app"), base.join("store"));
+    app(&root);
+    index(&root, &store, false);
+    let search = || engine(&store, &root, true).call("search_symbols", json!({"query": QUESTION})).unwrap();
+    assert_eq!(search()["retrieval"], json!({"mode": "lexical"}));
+
+    // A cold embed publishes the lexical segment and starts embedding.
+    index_stuck(&root, &store);
+    running(&store, &root, 14950);
+    assert_eq!(search()["retrieval"], json!({"mode": "lexical", "coverage": 0.0, "eta_s": 14950}));
+    // Asking for vectors that are not there yet is still an error.
+    let e = engine(&store, &root, true).call("search_symbols", json!({"query": QUESTION, "mode": "hybrid"}));
+    assert!(e.is_err());
+
+    // Indexing without `--embed` drops the record: embedding is off again.
+    index(&root, &store, false);
+    assert_eq!(search()["retrieval"], json!({"mode": "lexical"}));
+}

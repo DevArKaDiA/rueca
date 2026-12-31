@@ -330,9 +330,42 @@ answer's `retrieval`) when its model cannot load, and `mode` (`lexical`,
 by content, so a re-index, another branch or another repository embeds only
 new text.
 
-**What it costs.** Indexing Rueca itself (9,319 symbols) took 400 s on an M1
-Pro with Metal, about 23 symbols/s, once; a CLI query takes about 0.25 s
-including the model load (the MCP server loads it once).
+**It runs on a CPU and stays out of the way** (RFC 0007 §18). A GPU only
+speeds indexing up; nothing needs one.
+
+- **Threads.** Embedding uses the performance cores (physical cores off
+  Apple silicon), never more than a container's CPU quota allows, **leaves
+  one free** and lowers its own priority, so the machine and a running
+  `rueca mcp` stay responsive. Questions are embedded on the CPU with at
+  most 4 threads, even when a GPU embedded the index.
+- **No time limit, resumable.** Every 256 symbols are saved as they are
+  embedded. Ctrl-C (or a `kill`) finishes the batch in flight and exits
+  with status 130; a crash or a power loss costs at most that batch.
+  Running the same command again embeds only what is missing.
+- **Progress and ETA.** On a terminal: `vectors: 5,120 / 93,210 symbols
+  (5.5%) · 1,180 tok/s · 9 threads cpu · ETA 4 h 09 min`. `rueca status`
+  shows it too (`qwen3-0.6b-q8 5.5% (ETA 4 h 09 min)`, or `… interrupted`).
+- **Answers stay hybrid while you edit.** After a change, the index is
+  republished at once with the vectors it already had, and the new symbols
+  are embedded behind it. Meanwhile `retrieval.coverage` in the answer says
+  which share of the symbols has a vector (omitted when complete), and
+  `retrieval.eta_s` when the rest arrives.
+
+| Variable (or `[retrieval]` key) | Meaning | Default |
+|---|---|---|
+| `RUECA_EMBED_THREADS` (`threads`) | Threads of bulk embedding, used as given | usable cores − reserve |
+| `RUECA_EMBED_RESERVE_CORES` (`reserve_cores`) | Cores bulk embedding leaves free | 1 (`rueca index`), 0 (`rueca embed`) |
+| `RUECA_EMBED_NICE` (`nice`) | Niceness added to the embedding process; `0`: none | 10 (`rueca index`), 0 (`rueca embed`) |
+| `RUECA_EMBED_BACKEND` (`backend`) | Where bulk embedding runs: `auto` (the build's GPU if any) or `cpu` | `auto` |
+| `RUECA_EMBED_QUERY_THREADS` (`query_threads`) | Threads of the query-time embedder | min(4, usable cores) |
+| `RUECA_EMBED_QUERY_BACKEND` (`query_backend`) | Where a question is embedded: `cpu`, or `auto` to use the build's GPU | `cpu` |
+
+**What it costs.** On an M4 Pro (10 performance cores), indexing Rueca
+itself (15,951 symbols, 2.4 M tokens) takes 9 min with Metal (4,380
+tokens/s) and about 27 min on the CPU alone (9 threads, 1,450 tokens/s),
+once. A hybrid question costs 60 ms on a warm MCP server (84 ms while a
+CPU embed of another repository runs, p95 112 ms; lexical answers stay
+near 1 ms); a CLI query pays the model load on every call, about 0.25 s.
 
 **When it helps.** On the S1 calibration split (118 instances, File Acc@5 /
 Function Acc@10), natural-language questions (the issue text) gain: hybrid

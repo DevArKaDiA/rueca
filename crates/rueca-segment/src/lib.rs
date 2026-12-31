@@ -303,6 +303,7 @@ mod ngram;
 pub mod org;
 mod packs;
 mod priors;
+pub mod progress;
 mod segment;
 mod store;
 mod symbols;

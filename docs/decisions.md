@@ -3,6 +3,7 @@
 <details>
 <summary>Contents</summary>
 
+- [2026-12-27 — Semantic search, PR A: niceness on macOS, the measured thread budget, what an answer says while vectors are partial (RFC 0007 §18)](#2026-12-27--semantic-search-pr-a-niceness-on-macos-the-measured-thread-budget-what-an-answer-says-while-vectors-are-partial-rfc-0007-18)
 - [2026-12-27 — Semantic search: the owner's answers to RFC 0007 §18.10; the Jina code embedders](#2026-12-27--semantic-search-the-owners-answers-to-rfc-0007-1810-the-jina-code-embedders)
 - [2026-12-26 — Semantic search: CPU first, a core reserve, resumable indexing with an ETA, a model registry (RFC 0007 §18)](#2026-12-26--semantic-search-cpu-first-a-core-reserve-resumable-indexing-with-an-eta-a-model-registry-rfc-0007-18)
 - [2026-11-25 — SQL: held-out parse errors 25.0%; back to `preview`](#2026-11-25--sql-held-out-parse-errors-250-back-to-preview)
@@ -75,6 +76,165 @@
 - [2026-10-20 — Open source, vendor-neutral](#2026-10-20--open-source-vendor-neutral)
 
 </details>
+
+## 2026-12-27 — Semantic search, PR A: niceness on macOS, the measured thread budget, what an answer says while vectors are partial (RFC 0007 §18)
+
+PR A of RFC 0007 §18.9 is implemented: the thread budget with its
+reserve, a lower priority for bulk embedding, the CPU query embedder, the
+progress record with an ETA, `retrieval.coverage` / `eta_s`, signal
+handling, and a first publication that keeps the vectors that exist. This
+entry records what was measured and what was decided on the way. RFC 0007
+§18.11 has the same numbers next to the design.
+
+**Host of every number below.** Apple M4 Pro, 10 performance and 4
+efficiency cores, 48 GB, macOS 26.4.1; a release build; the default
+preset `qwen3-0.6b-q8`; Rueca's own repository (15,951 symbols, 2.39 M
+tokens) as the served snapshot and a second checkout of it (16,111
+symbols, a cold vector cache) as the bulk job. Reproduce with
+`bench/scripts/embed_load.py`.
+
+**Decided: on macOS the bulk process lowers its niceness and sets no QoS
+class** (RFC 0007 §18.10, question 8). Bulk embedding alone on the CPU, 9
+threads, tokens/s over the first batches:
+
+| Priority of the bulk process | tokens/s |
+|---|---:|
+| niceness 0 | 1,395 |
+| niceness 10 (the default) | 1,455 |
+| niceness 11 / 15 / 19 | 1,468 / 1,477 / 1,462 |
+| QoS utility (`taskpolicy -c utility`) | 291 |
+| QoS background (`taskpolicy -c background`) | no batch of 256 texts (36.7 k tokens) in 348 s: under 105 |
+
+- Niceness costs nothing when the machine is otherwise idle (the spread is
+  noise). A utility class costs 80%.
+- A background class confines the process to the 4 efficiency cores. With
+  more threads than cores there, llama.cpp's thread barrier, which spins,
+  collapses: each of the thousands of barriers in a forward pass waits for
+  threads that are not running.
+- The same collapse appears whenever macOS itself moves the process tree
+  to its background band (an App Nap of the application that started it:
+  scheduling priority 4). It was observed during these measurements, with
+  every thread on the efficiency cores and the performance cores idle; a
+  hybrid query then took 5 to 13 s. Nothing in Rueca asks for that band,
+  and nothing in it can refuse it. The bench script reports such calls
+  apart (`throttled`).
+- **Niceness does not buy latency on this machine either**: under load
+  the hybrid p95 is 112 ms with niceness 10 and 101 ms with niceness 0
+  (below). macOS has 14 cores for 13 busy threads and moves the overflow
+  to the efficiency cores. It stays on by default for the machines where
+  cores are short (a container quota, Linux without efficiency cores),
+  where the scheduler does weigh it.
+
+**Measured: the latency floor of RFC 0007 §18.8 holds with the default
+settings.** A warm `rueca mcp` answering `search_symbols` back to back
+while `rueca index --embed` embeds the second checkout; milliseconds;
+calls made while macOS held either process in its background band are
+left out (0 to 55 of the 300–400 hybrid calls of a row):
+
+| Bulk job | Query embedder | Hybrid idle p50 / p95 | Hybrid loaded p50 / p95 / p99 / max | Lexical loaded p50 / p95 | Bulk tokens/s |
+|---|---|---:|---:|---:|---:|
+| **CPU, 9 threads, niceness 10 (defaults, `RUECA_EMBED_BACKEND=cpu`)** | CPU, 4 threads | 60 / 68 | **84 / 112 / 133 / 165** | **0.6 / 1.0** | — |
+| the same, queries every 0.5 s | CPU, 4 threads | 80 / 86 | 84 / 108 / 120 / 135 | 0.7 / 1.1 | 1,428 |
+| **Metal (the default on Apple silicon), niceness 10** | CPU, 4 threads | 59 / 64 | **66 / 73 / 75 / 87** | **0.5 / 0.7** | 4,385 |
+| CPU, 9 threads, niceness 0 | CPU, 4 threads | 59 / 64 | 82 / 101 / 122 / 142 | 0.6 / 1.0 | — |
+| CPU, 10 threads, no reserve | CPU, 4 threads | 59 / 64 | 93 / 129 / 173 / 192 | 0.9 / 1.4 | — |
+| CPU, 9 threads | CPU, 1 thread | 160 / 179 | 184 / 212 / 217 / 227 | 0.6 / 0.7 | — |
+| CPU, 9 threads | CPU, 2 threads | 92 / 102 | 113 / 130 / 142 / 170 | 0.6 / 1.0 | — |
+| CPU, 9 threads | CPU, 8 threads | 42 / 46 | 66 / 213 / 441 / 495 | 0.6 / 0.9 | — |
+| CPU, 9 threads | Metal (`RUECA_EMBED_QUERY_BACKEND=auto`) | 43 / 48 | 54 / 62 / 65 / 68 | 0.6 / 1.1 | — |
+
+- The floor is hybrid p95 ≤ 300 ms and lexical p95 ≤ 100 ms: 112 ms and
+  1.0 ms with a CPU bulk job, 73 ms and 0.7 ms with the Metal one.
+- The bulk job's rate is given where no call was throttled. Queries every
+  0.5 s cost it 2% (1,428 against 1,455 tokens/s alone); with calls back
+  to back it shares its cores with four busy query threads and the rows'
+  records read 905 to 960 tokens/s, throttled spans included.
+- **The reserve of one core is worth 13% of the hybrid p95** here (112
+  against 129 ms) and a quieter tail (165 against 192 ms).
+- **`RUECA_EMBED_QUERY_THREADS` stays `min(4, usable)`**: 4 threads have
+  the best loaded p95. 8 are faster on an idle machine (42 ms) and worse
+  under load (p95 213 ms, 8 of 293 calls over 300 ms); 1 and 2 are slower
+  everywhere.
+- A query on Metal is 17 ms faster than on the CPU (43 against 60 ms).
+  The CPU stays the default (the owner's decision): a GPU busy with a
+  bulk job must not delay an answer, and a replica needs no GPU.
+
+**Measured: Metal vectors searched with a CPU query vector** (the default
+on Apple silicon after this PR; RFC 0007 §9's guard is a top-10 overlap ≥
+0.9). 300 Rust functions of the repository and 30 questions, each
+embedded on Metal and on the CPU (`rueca embed`, `--cpu`):
+
+- cosine between the two vectors of a document: minimum 0.99944, mean
+  0.99972; of a query: minimum 0.99947;
+- top-10 overlap over the Metal documents, CPU query against Metal query:
+  mean 0.973, minimum 0.9; the same first result for 29 of 30 questions.
+
+**Measured: ETA error** (RFC 0007 §18.8), a cold embed of the served
+repository; the ETA shown when coverage first passed each mark against
+the time the pass really took from there:
+
+| Backend | At coverage | ETA shown | Real remaining | Error |
+|---|---:|---:|---:|---:|
+| Metal, 4,400 tokens/s, 9 min 08 s | 11% | 481 s | 487 s | 1.2% |
+| | 26% | 406 s | 410 s | 0.9% |
+| | 51% | 270 s | 273 s | 1.0% |
+| | 75% | 136 s | 138 s | 1.2% |
+| CPU, 9 threads, 31 min 42 s | 11% | 1,459 s | 1,716 s | 15.0% |
+| | 26% | 1,232 s | 1,483 s | 16.9% |
+| | 51% | 818 s | 1,070 s | 23.5% |
+| | 75% | 410 s | 662 s | 38.0% |
+
+- The CPU run held 1,449 to 1,455 tokens/s up to 80% coverage, and every
+  ETA shown from 6% to 80% named the same finish within 13 s. Then macOS
+  moved the process tree to its background band (96 of 906 samples) and
+  the rest took about 250 s longer. The error is that episode: an ETA
+  assumes the current rate holds (RFC 0007 §18.4), and says so by showing
+  the rate next to it.
+- The Metal run was not throttled (1 sample of 269).
+
+**Decided on the way** (each is in RFC 0007 §18 as amended):
+
+- **A partly covered segment names its missing symbols**
+  (`vectors.missing`), instead of the reader inferring them from labels.
+  The lexical-only rule then touches exactly the symbols waiting for a
+  vector; a symbol that can never have one (a constant, a field) is fused
+  as before, so complete snapshots rank byte for byte as they did. A fully
+  covered segment has no such component and is unchanged on disk.
+- **"Cold" is decided by the snapshot being replaced**, not by the cache:
+  the first publication keeps vectors only when the entry already answers
+  with vectors of the same model. A first embed that was interrupted and
+  resumed therefore stays lexical until it completes, and reports
+  `{"mode": "lexical", "coverage": …}`; answers never turn hybrid at 5%
+  coverage.
+- **`coverage` counts the snapshots embedding is enabled for**: those
+  whose vectors the answer uses and those with a progress record that is
+  not `done`. A snapshot with neither is a lexical one, named in
+  `retrieval.lexical` as before; counting it would need the reader to
+  know which labels a model embeds.
+- **`RUECA_EMBED_BACKEND=auto|cpu` is in PR A**, not PR B: the CPU rows
+  above cannot be measured on Apple silicon without it. The named GPU
+  backends stay in PR B.
+- **`rueca embed` adds no niceness by default** (it is the measurement
+  tool, reserve 0); `RUECA_EMBED_NICE` still applies when set.
+- **Interruption** is status 130. A second signal, or one outside the
+  vectors pass, ends the process at once, so Ctrl-C during extraction
+  behaves as before.
+- **Indexing an entry without `--embed` removes its progress record**:
+  the snapshot is lexical again and its answers say nothing about vectors.
+
+**Not in PR A:**
+
+- `rueca serve` `/status` and the `rueca_embed_*` metrics, and
+  `[indexing.embed]` in `rueca-service.toml`: service mode does not embed
+  yet, so there is nothing to report; they come with PR D. `--role all`
+  already keeps the reserve for the rest of indexing (`[indexing] threads
+  = 0` is `usable − reserve` there).
+- `rueca mcp` does not embed on `main` (its auto-index is lexical); its
+  reserve of 2 is in the budget table and its tests, unused until it does.
+- The partial-coverage quality rows of §18.8 (File Acc@5 and Function
+  Acc@10 with vectors masked to 50–99%) need the bench's S1 runs with a
+  masking arm. They move to PR B, which is where their one consumer is:
+  the switch threshold of §18.5 (§18.10, question 3).
 
 ## 2026-12-27 — Semantic search: the owner's answers to RFC 0007 §18.10; the Jina code embedders
 

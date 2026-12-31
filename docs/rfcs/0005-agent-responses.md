@@ -116,7 +116,8 @@ Every tool response is:
 
 > [!NOTE]
 > *Amended by [RFC 0007](0007-semantic-search.md) (§8.2, implemented;
-> §18.4, 2026-12-26, design): `search_symbols` answers carry `retrieval`
+> §18.4, 2026-12-26, implemented by PR A of §18.9): `search_symbols`
+> answers carry `retrieval`
 > between `next_cursor` and `budget`. It names the ranking the call got
 > and, when vectors are partial, how much of the selection they cover.*
 

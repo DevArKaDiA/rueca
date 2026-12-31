@@ -9,6 +9,7 @@ authors.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+rueca-embed.workspace = true
 rueca-extract.workspace = true
 rueca-index.workspace = true
 rueca-mcp.workspace = true

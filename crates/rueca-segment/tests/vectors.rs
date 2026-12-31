@@ -273,3 +273,42 @@ fn synth_graph(n: usize) -> (ResolvedGraph, Mem) {
     g.files = vec![file];
     (g, Mem(HashMap::from([("a.py".to_string(), src.into_bytes())])))
 }
+
+/// A partly covered segment (RFC 0007 §18.4): the vectors that exist plus
+/// the nodes still waiting for one.
+#[test]
+fn partial_coverage_lists_the_missing_nodes() {
+    let (g, mem) = graph();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let mut part = VectorsWrite::new(meta(4));
+    part.push(2, [2; 32], &[1.0, 0.0, 0.0, 0.0]).unwrap();
+    part.push(4, [4; 32], &[0.6, 0.0, 0.8, 0.0]).unwrap();
+    part.push_missing(3).unwrap();
+    part.push_missing(5).unwrap();
+    assert!(part.push_missing(5).is_err(), "missing nodes must ascend");
+    assert_eq!((part.len(), part.missing()), (2, 2));
+    let m = write_segment_with(&g, &mem, dir.path(), Some(&part)).unwrap();
+    let seg = store.open_segment(&m.id).unwrap();
+    let v = seg.vectors().unwrap().unwrap();
+    assert_eq!((v.len(), v.units(), v.missing()), (2, 4, &[3u32, 5][..]));
+    assert!(v.is_missing(3) && !v.is_missing(2) && !v.is_missing(0));
+    assert_eq!(v.row_of(3), None);
+
+    // The full set replaces the partial one: nothing missing, and the
+    // bytes of a fully covered segment do not depend on the detour.
+    let full = store.republish_with_vectors(&seg, &vectors(4)).unwrap();
+    let v2seg = store.open_segment(&full.id).unwrap();
+    let v2 = v2seg.vectors().unwrap().unwrap();
+    assert_eq!((v2.len(), v2.units(), v2.missing().len()), (4, 4, 0));
+
+    // A missing node that also has a vector, or lies outside the graph, is refused.
+    let mut bad = VectorsWrite::new(meta(4));
+    bad.push_missing(99).unwrap();
+    assert!(store.republish_with_vectors(&seg, &bad).is_err());
+    let mut overlap = VectorsWrite::new(meta(4));
+    overlap.push(2, [2; 32], &[1.0, 0.0, 0.0, 0.0]).unwrap();
+    overlap.push_missing(2).unwrap();
+    let m = write_segment_with(&g, &mem, dir.path(), Some(&overlap)).unwrap();
+    assert!(store.open_segment(&m.id).and_then(|s| s.vectors().map(|v| v.is_some())).is_err());
+}

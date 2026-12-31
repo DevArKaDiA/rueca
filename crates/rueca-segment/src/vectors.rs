@@ -8,9 +8,16 @@
 //! | `vectors.keys` | `[[u8; 32]; V]` | vector keys (the store cache's keys, [`crate::vcache`]) |
 //! | `vectors.scale` | `[f32; V]` | per-row scale: component = `i8 × scale` |
 //! | `vectors.data` | `[i8; V × dims]` | rows, Matryoshka-truncated to `dims` and re-normalized before quantization |
+//! | `vectors.missing` | `[u32; M]` | node ids that can have a vector and have none yet, strictly ascending; absent when `M` = 0 |
 //!
-//! `vectors.meta` and `vectors.nodes` are checksummed when the segment
-//! opens; `keys`, `scale` and `data` (the bulk) are checksummed on the first
+//! A segment is **partly covered** when `vectors.missing` is present (RFC
+//! 0007 §18.4): it was published with the vectors that existed while the
+//! rest were being embedded. Coverage is `V / (V + M)`; a fully covered
+//! segment has no such component and is byte for byte what it was before
+//! partial coverage existed.
+//!
+//! `vectors.meta`, `vectors.nodes` and `vectors.missing` are checksummed
+//! when the segment opens; `keys`, `scale` and `data` (the bulk) are checksummed on the first
 //! [`crate::Segment::vectors`] call of the process, so lexical queries never
 //! pay for them.
 
@@ -32,6 +39,8 @@ pub const KEYS: &str = "vectors.keys";
 pub const SCALE: &str = "vectors.scale";
 /// `vectors.data`.
 pub const DATA: &str = "vectors.data";
+/// `vectors.missing`.
+pub const MISSING: &str = "vectors.missing";
 
 /// Components checksummed lazily (on first use), not at open.
 pub(crate) fn is_lazy(name: &str) -> bool {
@@ -154,6 +163,7 @@ pub struct VectorsWrite {
     keys: Vec<[u8; 32]>,
     scale: Vec<f32>,
     data: Vec<i8>,
+    missing: Vec<u32>,
 }
 
 impl VectorsWrite {
@@ -161,7 +171,14 @@ impl VectorsWrite {
     pub fn new(mut meta: VectorsMeta) -> VectorsWrite {
         meta.rows = 0;
         "i8".clone_into(&mut meta.encoding);
-        VectorsWrite { meta, nodes: Vec::new(), keys: Vec::new(), scale: Vec::new(), data: Vec::new() }
+        VectorsWrite {
+            meta,
+            nodes: Vec::new(),
+            keys: Vec::new(),
+            scale: Vec::new(),
+            data: Vec::new(),
+            missing: Vec::new(),
+        }
     }
 
     /// Adds the vector of `node` (ascending order), given at any width ≥
@@ -190,6 +207,25 @@ impl VectorsWrite {
         Ok(())
     }
 
+    /// Records that `node` can have a vector and has none yet (ascending
+    /// order): the segment is partly covered.
+    ///
+    /// # Errors
+    ///
+    /// Nodes out of order.
+    pub fn push_missing(&mut self, node: NodeId) -> Result<()> {
+        if self.missing.last().is_some_and(|&last| last >= node) {
+            return Err(SegmentError::Other(format!("vectors: missing node {node} out of order")));
+        }
+        self.missing.push(node);
+        Ok(())
+    }
+
+    /// Nodes recorded without a vector.
+    pub fn missing(&self) -> usize {
+        self.missing.len()
+    }
+
     /// The meta written with the vectors.
     pub fn meta(&self) -> &VectorsMeta {
         &self.meta
@@ -206,7 +242,7 @@ impl VectorsWrite {
     }
 
     pub(crate) fn check_nodes(&self, node_count: usize) -> Result<()> {
-        match self.nodes.last() {
+        match self.nodes.last().max(self.missing.last()) {
             Some(&n) if n as usize >= node_count => {
                 Err(SegmentError::Other(format!("vectors: node {n} beyond the {node_count} nodes of the segment")))
             }
@@ -220,7 +256,11 @@ impl VectorsWrite {
         w.add_pod(NODES, &self.nodes)?;
         w.add(KEYS, self.keys.as_flattened())?;
         w.add_pod(SCALE, &self.scale)?;
-        w.add_pod(DATA, &self.data)
+        w.add_pod(DATA, &self.data)?;
+        if !self.missing.is_empty() {
+            w.add_pod(MISSING, &self.missing)?;
+        }
+        Ok(())
     }
 }
 
@@ -232,6 +272,7 @@ pub struct Vectors {
     keys: Range<usize>,
     scale: Range<usize>,
     data: Range<usize>,
+    missing: Range<usize>,
 }
 
 fn corrupt(msg: impl Into<String>) -> SegmentError {
@@ -263,7 +304,18 @@ impl Vectors {
         if ids.windows(2).any(|w| w[0] >= w[1]) || ids.last().is_some_and(|&n| n as usize >= node_count) {
             return Err(corrupt("vectors.nodes not ascending or out of range"));
         }
-        Ok(Some(Vectors { meta, map: bundle.map.clone(), nodes, keys, scale, data }))
+        let missing = match bundle.range(MISSING) {
+            Ok(_) => bundle.pod_range::<u32>(MISSING)?,
+            Err(_) => 0..0,
+        };
+        let gone: &[u32] = bytemuck::cast_slice(&bundle.map[missing.clone()]);
+        if gone.windows(2).any(|w| w[0] >= w[1])
+            || gone.last().is_some_and(|&n| n as usize >= node_count)
+            || gone.iter().any(|n| ids.binary_search(n).is_ok())
+        {
+            return Err(corrupt("vectors.missing not ascending, out of range or overlapping vectors.nodes"));
+        }
+        Ok(Some(Vectors { meta, map: bundle.map.clone(), nodes, keys, scale, data, missing }))
     }
 
     /// The record of the vectors.
@@ -284,6 +336,22 @@ impl Vectors {
     /// Whether there is no vector.
     pub fn is_empty(&self) -> bool {
         self.meta.rows == 0
+    }
+
+    /// Node ids that can have a vector and have none yet, ascending; empty
+    /// for a fully covered segment.
+    pub fn missing(&self) -> &[u32] {
+        bytemuck::cast_slice(&self.map[self.missing.clone()])
+    }
+
+    /// Whether `node` can have a vector and has none yet.
+    pub fn is_missing(&self, node: NodeId) -> bool {
+        self.missing().binary_search(&node).is_ok()
+    }
+
+    /// Nodes that can have a vector: those that have one and those missing.
+    pub fn units(&self) -> usize {
+        self.meta.rows + self.missing().len()
     }
 
     /// Node ids with a vector, ascending (row order).
