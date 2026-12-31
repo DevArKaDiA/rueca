@@ -3,6 +3,7 @@
 <details>
 <summary>Contents</summary>
 
+- [2026-12-31 — Semantic search, PR B: the model registry, switching without a lexical gap, what partial coverage costs (RFC 0007 §18)](#2026-12-31--semantic-search-pr-b-the-model-registry-switching-without-a-lexical-gap-what-partial-coverage-costs-rfc-0007-18)
 - [2026-12-30 — PHP: Laravel routes land on their controller methods](#2026-12-30--php-laravel-routes-land-on-their-controller-methods)
 - [2026-12-27 — Semantic search, PR A: niceness on macOS, the measured thread budget, what an answer says while vectors are partial (RFC 0007 §18)](#2026-12-27--semantic-search-pr-a-niceness-on-macos-the-measured-thread-budget-what-an-answer-says-while-vectors-are-partial-rfc-0007-18)
 - [2026-12-27 — Semantic search: the owner's answers to RFC 0007 §18.10; the Jina code embedders](#2026-12-27--semantic-search-the-owners-answers-to-rfc-0007-1810-the-jina-code-embedders)
@@ -77,6 +78,258 @@
 - [2026-10-20 — Open source, vendor-neutral](#2026-10-20--open-source-vendor-neutral)
 
 </details>
+
+## 2026-12-31 — Semantic search, PR B: the model registry, switching without a lexical gap, what partial coverage costs (RFC 0007 §18)
+
+PR B of RFC 0007 §18.9 is implemented: a catalogue with roles and tiers,
+the encoder presets, custom models by environment, switching models
+while the previous vectors keep serving, `rueca vectors gc`, GPU backends
+by name, and the partial-coverage measurement PR A left to it. This entry
+records what was measured and what was decided on the way. RFC 0007
+§18.12 has the same numbers next to the design.
+
+**Host of every number below.** Apple M4 Pro, 10 performance and 4
+efficiency cores, 48 GB, macOS 26.4.1; a release build. Quality is the S1
+calibration split (193 instances with gold, 14 language families), File
+Acc@5 / Function Acc@10, hybrid at the default fusion (α 0.5, N 100,
+min-max). Reproduce with `rueca-bench presets` (`bench/README.md`,
+*Presets and partial coverage*); the report is in
+`docs/bench/presets-calibration.json`.
+
+**Decided: the catalogue ships five encoder presets as `measured`
+options, and one default.** `coderank-137m` (and its `Q8_0`),
+`granite-small-47m` and `minilm-l6-22m` are ported from the branches, as
+decided on 2026-12-27. `jina-v2-base-code-161m` joins them: it runs under
+llama.cpp.
+
+- **Jina v2, verified.** The `Q8_0` file that `ggml-org` (the llama.cpp
+  organization) publishes loads as a JinaBERT encoder with mean pooling
+  and 768 dimensions, at 7,901 tokens/s on 9 CPU threads. A text's vectors
+  on Metal and on the CPU agree (query-to-document cosines within 0.005),
+  and three questions rank their own function first, with a margin of
+  0.6. It was **not** compared with the float32 reference of
+  `sentence-transformers` *(unverified)*: the bench rows below are its
+  evidence.
+- **Not ported**: `gte-modernbert-149m` (the decision names three
+  encoders), `bge-small-33m`, `arctic-xs-22m`, `qwen3-0.6b-q4`. Rerankers
+  come with PR C: the catalogue has the role, and choosing a reranker as
+  the embedder is an error.
+- **The encoder conversions are not published.** Rueca's `f16` / `Q8_0`
+  files of CodeRankEmbed, granite and MiniLM are reproducible with
+  llama.cpp's converter, but no release holds them. Those presets are
+  `unavailable`: `rueca models pull` says so, `rueca models import`
+  registers a local conversion after checking its sha256. **Publishing
+  them is an owner action**, and it turns the status with one line each.
+- **No non-commercial preset** (RFC 0002 §2). The Jina code embedders
+  (CC-BY-NC-4.0) are reachable as custom models only; a test asserts no
+  preset's license contains `NC`.
+
+**Measured: CPU throughput per preset and thread count.** `rueca embed
+--bench --cpu --threads N`, synthetic inputs of about 210 tokens, one
+timed run each; tokens/s (texts/s, which is symbols/s for symbols of that
+size). 9 threads is `usable − 1`, what `rueca index --embed` uses.
+
+| Preset | Size | Dims | 1 thread | 2 | 4 | 8 | 9 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `qwen3-0.6b-q8` (default) | 639 MB | 1024 | 196 (1.0) | 384 (1.9) | 741 (3.7) | 1,298 (6.5) | 1,450 (7.2) |
+| `coderank-137m` (`f16`) | 274 MB | 768 | 830 (4.0) | 1,556 (7.4) | 3,043 (14.5) | 5,333 (25.4) | 5,838 (27.8) |
+| `coderank-137m-q8` | 146 MB | 768 | 1,166 (5.6) | 2,264 (10.8) | 4,285 (20.4) | 7,579 (36.1) | 8,456 (40.3) |
+| `jina-v2-base-code-161m` (`Q8_0`) | 173 MB | 768 | 1,115 (5.5) | 2,155 (10.7) | 4,102 (20.3) | 7,113 (35.2) | 7,901 (39.1) |
+| `granite-small-47m` (`f16`) | 97 MB | 384 | 2,552 (12.6) | 4,753 (23.5) | 9,068 (44.9) | 14,157 (70.1) | 15,964 (79.0) |
+| `minilm-l6-22m` (`f16`) | 46 MB | 384 | 5,841 (27.8) | 11,056 (52.7) | 20,814 (99.2) | 31,537 (150.2) | 34,657 (165.1) |
+
+- Scaling is close to linear up to the performance cores: 7.4× from 1 to
+  9 threads for the default, 5.9× for MiniLM, whose forward pass is short
+  enough for the thread barrier to show.
+- The numbers agree with the branch measurements of November (1,385,
+  5,961, 15,952 and 39,869 tokens/s for the four that were measured
+  there), within the 10–30% a CPU row varies between passes.
+- `Q8_0` is 45% faster than `f16` on the same encoder (CodeRankEmbed).
+- A cold index of 100,000 symbols (20 M tokens) on these 9 threads is
+  3.8 h with the default, 57 min with CodeRankEmbed, 42 min with Jina v2,
+  21 min with granite and 10 min with MiniLM *(estimates: tokens ÷ rate)*.
+- These rates are in `rueca models list` (`CPU TOK/S`). They are one
+  machine's: a guide to the cost, never a gate.
+
+**Measured: quality per preset.**
+
+| Ranking | Tier | issue text (`raw`) | Function Acc@10 against BM25 (95% interval) | keywords (`kw`) | CPU tokens/s |
+|---|---|---:|---|---:|---:|
+| BM25 (`grep`) | baseline | 80.3 / 58.7 | — | 73.6 / 53.9 | — |
+| Rueca lexical | baseline | 77.7 / 64.1 | — | 75.1 / 52.7 | — |
+| hybrid `qwen3-0.6b-q8` | **default** | 82.9 / 70.1 | +11.4 (+4.2 … +18.6) | 75.6 / 55.1 | 1,450 |
+| hybrid `coderank-137m` | measured | 80.8 / 65.9 | +7.2 (+0.6 … +13.8) | 75.6 / 50.9 | 5,838 |
+| hybrid `coderank-137m-q8` | measured | 81.3 / 66.5 | +7.8 (+1.2 … +14.4) | 75.6 / 50.3 | 8,456 |
+| hybrid `jina-v2-base-code-161m` | measured | 80.3 / 65.9 | +7.2 (+0.6 … +13.8) | 73.1 / 55.7 | 7,901 |
+| hybrid `granite-small-47m` | measured | 82.9 / 65.3 | +6.6 (+0.6 … +12.6) | 76.2 / 57.5 | 15,964 |
+| hybrid `minilm-l6-22m` | measured | 80.3 / 60.5 | +1.8 (−4.2 … +7.8) | 74.1 / 50.3 | 34,657 |
+
+193 instances, 167 with function gold; no query failed. The interval is
+the paired bootstrap of Function Acc@10 on the issue text against BM25.
+Against **Rueca's own lexical ranking**, which is what a deployer has
+before choosing a model (difference and 95% interval):
+
+| Preset | issue text: File Acc@5 | issue text: Function Acc@10 | keywords: File Acc@5 | keywords: Function Acc@10 |
+|---|---|---|---|---|
+| `qwen3-0.6b-q8` | +5.2 (+1.0 … +9.3) | +6.0 (+0.6 … +11.4) | +0.5 (−3.6 … +4.7) | +2.4 (−2.4 … +7.2) |
+| `coderank-137m` | +3.1 (−1.6 … +7.8) | +1.8 (−3.0 … +6.6) | +0.5 (−3.6 … +4.7) | −1.8 (−7.2 … +3.6) |
+| `coderank-137m-q8` | +3.6 (−0.5 … +7.8) | +2.4 (−2.4 … +7.2) | +0.5 (−3.6 … +4.7) | −2.4 (−7.8 … +3.0) |
+| `jina-v2-base-code-161m` | +2.6 (−1.6 … +6.7) | +1.8 (−3.6 … +7.2) | −2.1 (−6.2 … +2.1) | +3.0 (−2.4 … +8.4) |
+| `granite-small-47m` | +5.2 (+1.0 … +9.3) | +1.2 (−3.6 … +6.0) | +1.0 (−2.6 … +4.7) | +4.8 (−0.0 … +10.2) |
+| `minilm-l6-22m` | +2.6 (−1.6 … +6.7) | −3.6 (−9.6 … +2.4) | −1.0 (−5.7 … +3.6) | −2.4 (−6.6 … +1.8) |
+
+- **The default is still the best, and the only one with a function-level
+  gain over Rueca's lexical ranking that excludes zero**: Function Acc@10
+  70.1 on the issue text, +6.0 over lexical and +11.4 over BM25.
+- **The two code-trained encoders tie**: CodeRankEmbed and Jina v2 reach
+  65.9, which is 7.2 points over BM25 and 1.8 over lexical, at 4 and 5.4
+  times the default's CPU rate.
+- **`Q8_0` costs CodeRankEmbed nothing measurable**: 81.3 / 66.5 against
+  the `f16` file's 80.8 / 65.9, a mean top-10 overlap of 0.97 with it, at
+  1.45 times its rate and half its size.
+- **granite-small is the best of the small ones**: it matches the default
+  on files (82.9, +5.2 over lexical) and is the best on keyword queries
+  (76.2 / 57.5), at 11 times the default's rate. Its function gain over
+  lexical on the issue text is +1.2, inside the noise.
+- **MiniLM is the cheapest and it shows**: 24 times the default's rate,
+  and Function Acc@10 60.5, below Rueca's lexical 64.1 (−3.6, an interval
+  that includes zero). Hybrid search with it finds files a little better
+  and functions no better than no embeddings.
+- **Keyword queries gain little from any of them**, as in November: the
+  intervals against lexical all include zero.
+- The default's numbers repeat November's on a larger split (83.1 / 70.1
+  on 118 instances then; granite 83.1 / 64.5 then, 82.9 / 65.3 now).
+
+**Decided: no floor on a preset that is not the default** (RFC 0004 §6,
+as amended). The rows above are published, `rueca models list` shows the
+tier, and nothing refuses MiniLM for being below the lexical ranking on
+one metric: a deployer with a 2-core machine may prefer a ranking that
+finishes. The default keeps its gates (RFC 0007 §11.2), and its answers
+are unchanged: the lexical and hybrid arms of 30 calibration instances
+(6 repositories, 60 queries each) return the same files, functions and
+scores from this branch and from `main`.
+
+**Not measured here**: the CoIR cheap profile of RFC 0007 §18.8 (the
+bench has no such arm yet), the cold embed's peak memory per preset, and
+the gated split, which stays untouched for the default's gates. `rueca-bench
+check` could not run in CI: the Benchmark workflow fails on `main` since
+2026-12-28 at its setup step, because a pinned corpus repository
+(`calogica/dbt-date`) now answers 404.
+
+
+**Measured: partial coverage, and what it says about the switch
+threshold.** The default preset with its vectors masked to a share, the
+other symbols ranked by the lexical-only rule (`s = b̂ · prior · route`,
+RFC 0007 §18.4). The mask hides vectors by key, which is the order a cold
+embed fills them in, so each row is what a snapshot published at that
+coverage answers.
+
+| Coverage | issue text (`raw`) | against lexical (95% interval) | keywords (`kw`) | against lexical (95% interval) |
+|---:|---:|---|---:|---|
+| 0% (Rueca lexical) | 77.7 / 64.1 | — | 75.1 / 52.7 | — |
+| 50% | 79.8 / 61.7 | File +2.1 (−2.1 … +6.2), Function −2.4 (−7.2 … +2.4) | 71.5 / 52.1 | File **−3.6 (−6.7 … −1.0)**, Function −0.6 (−5.4 … +4.2) |
+| 75% | 81.9 / 66.5 | File +4.1 (+0.0 … +8.3), Function +2.4 (−3.0 … +7.8) | 73.6 / 55.1 | File −1.6 (−5.7 … +2.6), Function +2.4 (−2.4 … +7.2) |
+| 90% | 82.4 / 70.1 | File +4.7 (+0.5 … +9.3), Function +6.0 (+0.0 … +11.4) | 75.6 / 53.9 | File +0.5 (−3.6 … +4.7), Function +1.2 (−3.6 … +6.0) |
+| 99% | 82.9 / 70.1 | File +5.2 (+1.0 … +9.3), Function +6.0 (+0.6 … +12.0) | 75.6 / 55.1 | File +0.5 (−3.6 … +4.7), Function +2.4 (−2.4 … +7.2) |
+| 100% | 82.9 / 70.1 | File +5.2 (+1.0 … +9.3), Function +6.0 (+0.6 … +11.4) | 75.6 / 55.1 | File +0.5 (−3.6 … +4.7), Function +2.4 (−2.4 … +7.2) |
+
+193 instances (167 with function gold), paired bootstrap against Rueca's
+lexical ranking of the same instances.
+
+- **At 99% the answer is the complete one.** That is the case PR A built
+  the rule for: a file changed, a few symbols wait for their vector.
+  Nothing is lost.
+- **At 90% nothing measurable is lost** on the issue text (Function
+  Acc@10 70.1, the complete value; File −0.5), and keyword queries are
+  within a point and a half.
+- **At 75% the snapshot is better than a lexical one** on the issue text
+  and no worse on keywords, with about half of the complete gain.
+- **At 50% it is not better than a lexical one**, and for keyword queries
+  it is worse: File Acc@5 −3.6, an interval that excludes zero. The rule
+  is not neutral at low coverage. A symbol without a vector keeps its
+  whole normalized BM25 score, while a symbol with one has it weighted by
+  α = 0.5 and needs a good cosine to make up for it, so the two halves of
+  the snapshot are not ranked on one scale.
+- So the lexical-only rule **holds where it is used today** (incremental
+  changes, coverage near 1) and **does not hold as a way to publish a
+  half-embedded model**.
+
+**Decided: `RUECA_EMBED_SWITCH_COVERAGE` stays at 1.0**, as decided on
+2026-12-27. The rows say what lowering it costs: 0.9 is safe on this
+split, 0.75 is a trade (answers improve earlier, by less), and below that
+a partly covered snapshot can answer worse than the lexical one it
+replaces. A scoring rule that puts both halves on one scale (weighting a
+missing symbol's BM25 by α as well, for instance) is the follow-up if a
+lower default is ever wanted; it is not built.
+
+**Decided: how a switch behaves.** The points RFC 0007 §18.5 left to the
+implementation.
+
+- **`retrieval.switch`, not an overloaded `coverage`.** During a switch
+  `retrieval.model` and `retrieval.coverage` keep describing the vectors
+  the answer used. The model on its way is a field of its own:
+  `{"model", "coverage", "eta_s"}`. An agent that reads `coverage` as
+  "how much of this answer is semantic" stays right.
+- **Nothing is embedded with the model being left.** Its vectors are read
+  from its cache directory by recomputing each symbol's key under its
+  embed key; symbols added since the switch began are missing and rank
+  lexically. When that directory is gone, or was built by another version
+  of the canonical text, the snapshot is lexical until the flip.
+- **A query needs one model's weights, not two**: the serving model's
+  until the flip, the target's after.
+- **An organization flips in one generation.** `rueca index --org FILE
+  --embed` embeds every member with the flip held, then republishes them
+  (no embedding) and updates the organization once. A failing member
+  flips nothing. One member indexed alone, through the organization
+  or by a plain `rueca index`, is held back while another serves another
+  model. Ref snapshots of an organization stay lexical;
+  the threshold does not apply to an organization, which flips when
+  every member is complete.
+- **Garbage collection is a command, with a grace.** `rueca vectors gc`
+  deletes a cache directory no segment and no progress record names, 24 h
+  after its last write: switching back within a day is free. It never
+  runs by itself. Under `RUECA_VECTOR_DIR` it deletes only what is named.
+- **A ref snapshot follows the switch.** It used to count as unchanged
+  whenever it had vectors; now its vectors must be the configured model's
+  and complete.
+
+**Decided: custom models.** Additions to RFC 0007 §18.5, made where the
+text was silent.
+
+- **`RUECA_EMBED_DOCUMENT_PREFIX`.** The Jina code embedders take a prefix
+  on both sides, and they are reachable only as custom models. The
+  document prefix is in the embed key, so two prefixes never share
+  vectors.
+- **`RUECA_EMBED_MODEL` may be an `https://` URL**, with
+  `RUECA_EMBED_MODEL_SHA256`. Only `rueca models pull` downloads it, and
+  its metadata is read from the pulled file.
+- **The sha256 of a local file is recorded next to it**
+  (`<file>.rueca-sha256`, with its size and modification time), so a
+  639 MB model is hashed once and again only when it changes.
+- **One stale entry does not break a models file.** What is wrong with
+  the file itself (syntax, an unknown field, two entries of one name) is
+  an error at once; what is wrong with one entry's weights is reported
+  when that entry is chosen.
+- **A model whose context is below the document budget (512 tokens) is
+  refused**, as the RFC says. A per-model budget would admit them; nobody
+  asked for one yet.
+- **`unmeasured` is also a built-in tier.** The larger Qwen3 presets have
+  no published bench rows; calling them `measured` would be false.
+
+**Decided: `vulkan` is a Cargo feature now, still unverified.** The error
+for `RUECA_EMBED_BACKEND=vulkan` names the feature that adds it, so the
+feature has to exist. It is one line over `llama-cpp-2/vulkan`, built by
+no CI job and by no release, and its vectors have not been checked
+against the reference on any GPU. A named backend that does not
+initialize fails the model load: asking for a GPU by name never runs on
+the CPU silently.
+
+Consequences: a deployer picks an embedder with one variable and sees
+what it costs before paying for it; a wrong choice fails before anything
+is published; changing the choice later costs a re-embed and no gap in
+answers. What remains of RFC 0007 §18: rerankers and endpoints (PR C),
+embedding in service mode with the organization flip in the updater
+(PR D).
 
 ## 2026-12-30 — PHP: Laravel routes land on their controller methods
 

@@ -423,6 +423,45 @@ phase, and the bulk run's rate.
 The numbers recorded for PR A are in `docs/decisions.md` (2026-12-27).
 Reported, never part of `check`: they depend on the host.
 
+### Presets and partial coverage (RFC 0007 §18.8)
+
+The project gates only its default embedder (RFC 0004 §6). For every
+other catalogue entry, and for a deployer's own model, it reports what it
+measured and sets no floor.
+
+```sh
+# Quality of one preset: the hybrid arm on the calibration split.
+RUECA_BENCH_VECTOR_PRESET=coderank-137m uv run --project bench rueca-bench run --arm rueca-hybrid --suite s1 --split calibration
+# A custom model: declare it for the binary, name it for the bench.
+RUECA_EMBED_MODEL=/models/mine.gguf RUECA_BENCH_VECTOR_PRESET=custom:mine uv run --project bench rueca-bench run --arm rueca-hybrid --suite s1 --split calibration
+# Partial coverage of the default preset: 50%, 75%, 90%, 99%.
+for m in 0.5 0.75 0.9 0.99; do
+  RUECA_BENCH_VECTOR_MASK=$m uv run --project bench rueca-bench run --arm rueca-hybrid --suite s1 --split calibration
+done
+# The report: catalogue, CPU throughput per thread count, quality per preset, partial coverage.
+uv run --project bench rueca-bench presets --json presets.json
+```
+
+- **`RUECA_BENCH_VECTOR_MASK`** (a share in `[0, 1)`) runs a vector mode
+  as if only that share of each snapshot's vectors existed. The binary
+  hides the others by vector key (`RUECA_VECTOR_MASK` on every query) and
+  scores them by the lexical-only rule, as it does for symbols still being
+  embedded. A cold embed runs in key order, so the mask is what a snapshot
+  published at that coverage answers. The index is the complete one: a
+  masked run costs queries only, and writes to its own directory
+  (`runs/s1/rueca-hybrid/<preset>-a0.5-n100-minmax-cov50/`).
+- **`rueca-bench presets`** embeds nothing. It reads the catalogue
+  (`rueca models list --json`), times `rueca embed --bench --cpu --threads
+  N` at 1, 2, 4, 8 and `usable − 1` threads for the presets whose weights
+  are in the cache (`--no-throughput` skips it), and scores the cached
+  runs with `compare`'s scorer: File Acc@5 and Function Acc@10 per preset
+  for `raw` and `kw`, next to BM25 and Rueca's lexical ranking, and the
+  default preset's rows at each mask. A preset without cached runs has no
+  quality row.
+- Throughput inputs are synthetic texts of about 210 tokens; texts/s is
+  symbols/s for symbols of that size. The rows name the host's CPU and
+  usable cores, and are never gated.
+
 ### Sharing a cache between checkouts
 
 `RUECA_BENCH_CACHE` moves the whole cache. `RUECA_BENCH_SHARED_CACHE` points at
