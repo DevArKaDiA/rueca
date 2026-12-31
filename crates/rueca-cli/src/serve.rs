@@ -26,6 +26,12 @@ pub fn cmd_serve(config: Option<PathBuf>, role: Option<&str>, check_config: bool
     };
     let sources = Sources { path: config, role };
     let env = |k: &str| std::env::var(k).ok();
+    // The model catalogue is validated at start-up (RFC 0007 §18.5): a
+    // custom model that cannot be used stops the service before it answers.
+    if let Err(e) = rueca_embed::catalogue() {
+        eprintln!("rueca: {e}");
+        return ExitCode::FAILURE;
+    }
     if check_config {
         let report = rueca_serve::check(&sources, &env);
         for w in &report.warnings {

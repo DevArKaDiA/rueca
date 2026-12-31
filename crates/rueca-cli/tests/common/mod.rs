@@ -144,6 +144,21 @@ pub fn rueca(store: &Path) -> Command {
         .env_remove("RUECA_EMBED_PRESET")
         .env_remove("RUECA_EXPERIMENTAL_CODE_MODE")
         .env_remove("RUECA_CODE_MODE_TIMING");
+    // The developer's own model choice must not leak into a test.
+    for var in [
+        "RUECA_EMBED_MODEL",
+        "RUECA_EMBED_MODEL_SHA256",
+        "RUECA_EMBED_INSTRUCTION",
+        "RUECA_EMBED_QUERY_PREFIX",
+        "RUECA_EMBED_DOCUMENT_PREFIX",
+        "RUECA_EMBED_POOLING",
+        "RUECA_MODELS_FILE",
+        "RUECA_EMBED_BACKEND",
+        "RUECA_EMBED_SWITCH_COVERAGE",
+        "RUECA_VECTOR_DIR",
+    ] {
+        c.env_remove(var);
+    }
     c
 }
 

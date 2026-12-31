@@ -101,7 +101,11 @@ struct Record {
 /// Runs `rueca embed`.
 pub fn run(store: &Path, args: &EmbedArgs, pretty: bool) -> anyhow::Result<()> {
     let config = RetrievalConfig::load(store)?;
-    let preset = rueca_embed::preset(config.preset_or_default(args.preset.as_deref()))?;
+    // `--preset`, else the environment's model (`RUECA_EMBED_MODEL`, or
+    // `RUECA_EMBED_PRESET`), else the configured one.
+    let env_preset = rueca_embed::registry::env_preset()?;
+    let name = config.preset_or_default(args.preset.as_deref().or(env_preset.as_deref()));
+    let preset = rueca_embed::catalogue()?.embedder(name)?;
     // A measurement tool (RFC 0007 §18.3): every usable core and its own
     // priority, unless the environment or `--threads` say otherwise.
     use rueca_embed::budget::{Context, Cores, Settings};
@@ -119,6 +123,7 @@ pub fn run(store: &Path, args: &EmbedArgs, pretty: bool) -> anyhow::Result<()> {
         batch_tokens: args.batch,
         threads: Some(budget.threads),
         cpu: args.cpu || budget.cpu,
+        require_gpu: budget.require_gpu && !args.cpu,
         query_instruction: args.instruction.clone(),
         text_builder_version: rueca_embed::TEXT_BUILDER_VERSION,
     };

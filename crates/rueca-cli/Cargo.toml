@@ -48,6 +48,8 @@ service = ["dep:rueca-serve"]
 embeddings = ["rueca-embed/embeddings"]
 # CUDA build of the embedding runtime (service builds).
 cuda = ["rueca-embed/cuda"]
+# Vulkan build of the embedding runtime: source builds only (RFC 0007 §18.2).
+vulkan = ["rueca-embed/vulkan"]
 # Starlark scripts in the experimental code mode (RFC 0009). Off by default:
 # `starlark` depends on crates with "unmaintained" RUSTSEC advisories that
 # the repository's `cargo deny` policy rejects. JavaScript is always built.

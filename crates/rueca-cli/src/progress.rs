@@ -112,8 +112,10 @@ pub fn percent(coverage: f64) -> String {
 pub fn line(p: &EmbedProgress) -> String {
     let done = p.units.cached + p.units.embedded;
     let eta = p.eta_s.map_or_else(|| "ETA …".to_string(), |s| format!("ETA {}", human_eta(s)));
+    // During a model switch: what answers meanwhile (RFC 0007 §18.5).
+    let serving = p.serving.as_ref().map_or_else(String::new, |s| format!(" · serving {}", s.preset));
     format!(
-        "vectors: {} / {} symbols ({}) · {} tok/s · {} thread{} {} · {eta}",
+        "vectors: {} / {} symbols ({}) · {} tok/s · {} thread{} {} · {eta}{serving}",
         thousands(done),
         thousands(p.units.total),
         percent(p.coverage()),
@@ -126,9 +128,14 @@ pub fn line(p: &EmbedProgress) -> String {
 
 /// The `VECTORS` cell of `rueca status` for an entry whose pass is not
 /// done: `preset 5.5% (ETA 4 h 09 min)`, `preset 5.5% interrupted`.
-pub fn status_cell(p: &EmbedProgress) -> String {
+///
+/// During a model switch (RFC 0007 §18.5) it shows both models: the one
+/// the snapshot still serves, with the share of the symbols it covers
+/// (`served`: vectors, symbols that can have one), then the one being
+/// embedded: `qwen3-0.6b-q8 98.9% → coderank-137m 41.0% (ETA 22 min)`.
+pub fn status_cell(p: &EmbedProgress, served: Option<(u64, u64)>) -> String {
     let pct = percent(p.coverage());
-    match p.state_now() {
+    let target = match p.state_now() {
         EmbedState::Running => match p.eta_now() {
             Some(eta) => format!("{} {pct} (ETA {})", p.preset, human_eta(eta)),
             None => format!("{} {pct} (embedding)", p.preset),
@@ -136,6 +143,14 @@ pub fn status_cell(p: &EmbedProgress) -> String {
         EmbedState::Interrupted => format!("{} {pct} interrupted", p.preset),
         EmbedState::Failed => format!("{} {pct} failed", p.preset),
         EmbedState::Done => p.preset.clone(),
+    };
+    match &p.serving {
+        Some(s) => {
+            let (have, of) = served.unwrap_or((s.units, p.units.total));
+            let share = if of == 0 { 1.0 } else { have as f64 / of as f64 };
+            format!("{} {} → {target}", s.preset, percent(share))
+        }
+        None => target,
     }
 }
 
@@ -172,6 +187,8 @@ mod tests {
             updated_at: unix_now(),
             pid: std::process::id(),
             error: None,
+            embed_key: String::new(),
+            serving: None,
         }
     }
 
@@ -204,13 +221,27 @@ mod tests {
     #[test]
     fn status_cells() {
         let mut p = record();
-        assert_eq!(status_cell(&p), "qwen3-0.6b-q8 5.5% (ETA 4 h 10 min)");
+        assert_eq!(status_cell(&p, None), "qwen3-0.6b-q8 5.5% (ETA 4 h 10 min)");
         p.eta_s = None;
-        assert_eq!(status_cell(&p), "qwen3-0.6b-q8 5.5% (embedding)");
+        assert_eq!(status_cell(&p, None), "qwen3-0.6b-q8 5.5% (embedding)");
         p.state = EmbedState::Interrupted;
-        assert_eq!(status_cell(&p), "qwen3-0.6b-q8 5.5% interrupted");
+        assert_eq!(status_cell(&p, None), "qwen3-0.6b-q8 5.5% interrupted");
         p.state = EmbedState::Failed;
-        assert_eq!(status_cell(&p), "qwen3-0.6b-q8 5.5% failed");
+        assert_eq!(status_cell(&p, None), "qwen3-0.6b-q8 5.5% failed");
+        // A model switch names what still answers, then what is on its way.
+        p.state = EmbedState::Running;
+        p.eta_s = Some(1320);
+        p.preset = "coderank-137m".into();
+        p.serving = Some(rueca_segment::progress::Serving {
+            preset: "qwen3-0.6b-q8".into(),
+            embed_key: "ab".into(),
+            units: 98_900,
+        });
+        assert_eq!(status_cell(&p, Some((98_900, 100_000))), "qwen3-0.6b-q8 98.9% → coderank-137m 5.5% (ETA 22 min)");
+        p.serving = None;
+        p.preset = "qwen3-0.6b-q8".into();
+        p.eta_s = None;
+        p.state = EmbedState::Failed;
         // A running record of a process long gone reads as interrupted.
         let mut dead = record();
         dead.updated_at -= 3600;
@@ -221,7 +252,7 @@ mod tests {
             .unwrap();
         child.wait().unwrap();
         dead.pid = child.id();
-        assert_eq!(status_cell(&dead), "qwen3-0.6b-q8 5.5% interrupted");
+        assert_eq!(status_cell(&dead, None), "qwen3-0.6b-q8 5.5% interrupted");
         let v = status_json(&dead);
         assert_eq!(
             (&v["state"], &v["eta_s"], &v["coverage"]),
