@@ -18,6 +18,10 @@ default = ["embeddings"]
 embeddings = ["dep:llama-cpp-2", "dep:ureq", "dep:rustls"]
 # CUDA build of llama.cpp (service builds, RFC 0007 §4.3).
 cuda = ["embeddings", "llama-cpp-2/cuda"]
+# Vulkan build of llama.cpp: source builds only (RFC 0007 §18.2). It needs
+# the Vulkan SDK to build and the Vulkan loader to run, so no release
+# binary has it, and no CI job builds it.
+vulkan = ["embeddings", "llama-cpp-2/vulkan"]
 
 [dependencies]
 serde.workspace = true

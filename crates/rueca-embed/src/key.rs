@@ -117,6 +117,14 @@ impl EmbedKey {
     pub fn digest(&self) -> &Digest {
         &self.0
     }
+
+    /// The key a segment recorded as hex (`vectors.meta`), to address the
+    /// vectors of a model that is not loaded: the one a snapshot still
+    /// serves while another is being embedded (RFC 0007 §18.5).
+    #[must_use]
+    pub fn from_hex(hex: &str) -> Option<EmbedKey> {
+        blake3::Hash::from_hex(hex).ok().map(|h| EmbedKey(Digest(*h.as_bytes())))
+    }
 }
 
 impl fmt::Display for EmbedKey {
@@ -223,6 +231,21 @@ pub enum Backend {
     Cpu,
     /// NVIDIA GPU through CUDA.
     Cuda,
+    /// A GPU through Vulkan (source builds only).
+    Vulkan,
+}
+
+impl Backend {
+    /// The name used in variables, records and messages.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Backend::Metal => "metal",
+            Backend::Cpu => "cpu",
+            Backend::Cuda => "cuda",
+            Backend::Vulkan => "vulkan",
+        }
+    }
 }
 
 /// The CPU feature level of this machine: `x86-64-v4`, `x86-64-v3`,

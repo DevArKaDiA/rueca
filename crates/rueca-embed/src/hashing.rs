@@ -67,6 +67,14 @@ impl HashingEmbedder {
         Self { meta, synonyms: HashMap::new() }
     }
 
+    /// The same embedder under another preset name, so a test can tell two
+    /// models (two widths, hence two embed keys) apart by name.
+    #[must_use]
+    pub fn named(mut self, preset: &str) -> Self {
+        self.meta.preset = preset.to_string();
+        self
+    }
+
     /// Queries cut at `budget` words instead of the default.
     #[must_use]
     pub fn with_query_budget(mut self, budget: usize) -> Self {

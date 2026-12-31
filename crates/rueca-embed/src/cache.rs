@@ -6,6 +6,10 @@
 //! <models>/<preset>/.<file>.part-*  a download in progress
 //! ```
 //!
+//! A custom entry (`custom:<name>`, [`crate::registry`]) with a `url`
+//! lives under `<models>/custom-<name>/`. One with a local `path` is used
+//! where it is and never enters the cache.
+//!
 //! `<models>` is `$RUECA_MODEL_DIR` when set (shared by several stores and
 //! by the bench), else `<store>/models`. A file is hashed once, after
 //! download or the first time a hand-placed file is used; afterwards its
@@ -20,7 +24,7 @@ use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 
 use crate::error::{Error, Result};
-use crate::presets::{PRESETS, Preset, WeightsFile};
+use crate::presets::{Preset, WeightsFile};
 
 /// Environment variable that moves the cache out of the store.
 pub const MODEL_DIR_ENV: &str = "RUECA_MODEL_DIR";
@@ -72,13 +76,16 @@ impl ModelCache {
     /// `<models>/<preset>/`.
     #[must_use]
     pub fn preset_dir(&self, preset: &Preset) -> PathBuf {
-        self.root.join(preset.name)
+        self.root.join(crate::registry::cache_dir_name(preset))
     }
 
     /// Where the preset's weights file lives (or would live).
     #[must_use]
     pub fn weights_path(&self, preset: &Preset) -> PathBuf {
-        self.preset_dir(preset).join(preset.weights.file_name)
+        match preset.weights.local {
+            Some(path) => PathBuf::from(path),
+            None => self.preset_dir(preset).join(preset.weights.file_name),
+        }
     }
 
     /// The preset's state in the cache.
@@ -88,15 +95,54 @@ impl ModelCache {
         let path = self.weights_path(preset);
         match fs::metadata(&path) {
             Err(_) => CacheState::Missing,
-            Ok(m) if m.len() == w.bytes && sidecar_matches(&path, w.sha256) => CacheState::Verified,
+            // A local custom model was hashed when the catalogue was
+            // resolved ([`crate::registry`]); its size stands for it here.
+            Ok(m) if w.local.is_some() && m.len() == w.bytes => CacheState::Verified,
+            Ok(m) if (w.bytes == 0 || m.len() == w.bytes) && sidecar_matches(&path, w.sha256) => CacheState::Verified,
             Ok(_) => CacheState::Unverified,
         }
     }
 
-    /// Every preset with its state, in manifest order.
+    /// Every entry of `catalogue` with its state: the manifest in order,
+    /// then the custom entries.
     #[must_use]
-    pub fn list(&self) -> Vec<(&'static Preset, CacheState)> {
-        PRESETS.iter().map(|p| (p, self.state(p))).collect()
+    pub fn list(&self, catalogue: &crate::Catalogue) -> Vec<(&'static Preset, CacheState)> {
+        catalogue.presets().into_iter().map(|p| (p, self.state(p))).collect()
+    }
+
+    /// Registers a local file as the preset's weights (a conversion made
+    /// by hand, before the project publishes it): checks its size and
+    /// sha256 against the manifest, then hard-links it into the cache (a
+    /// copy across filesystems) and writes the sidecar. A file already in
+    /// place is only verified.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sha256Mismatch`] or [`Error::Invalid`] (size) when the file
+    /// is not the pinned one, [`Error::Invalid`] for a custom model used in
+    /// place, I/O errors.
+    pub fn import(&self, preset: &Preset, src: &Path) -> Result<PathBuf> {
+        let w = &preset.weights;
+        if w.local.is_some() {
+            return Err(Error::Invalid(format!("`{}` is a local file used in place; nothing to import", preset.name)));
+        }
+        let size = fs::metadata(src).map_err(|e| Error::io(format!("cannot read {}", src.display()), e))?.len();
+        if w.bytes != 0 && size != w.bytes {
+            return Err(Error::Invalid(format!(
+                "{} is {size} bytes; preset `{}` pins {} bytes ({})",
+                src.display(),
+                preset.name,
+                w.bytes,
+                w.file_name
+            )));
+        }
+        verify_file(src, w)?;
+        let dest = self.weights_path(preset);
+        if !same_file(src, &dest) {
+            place(src, &dest)?;
+        }
+        write_sidecar(&dest, w.sha256)?;
+        Ok(dest)
     }
 
     /// The verified weights path, hashing a hand-placed file once.
@@ -126,8 +172,15 @@ impl ModelCache {
     ///
     /// # Errors
     ///
-    /// I/O errors other than "not found".
+    /// I/O errors other than "not found"; [`Error::Invalid`] for a custom
+    /// model used in place, which is not Rueca's to delete.
     pub fn remove(&self, preset: &Preset) -> Result<bool> {
+        if preset.weights.local.is_some() {
+            return Err(Error::Invalid(format!(
+                "`{}` is a local file used in place; Rueca does not delete it",
+                preset.name
+            )));
+        }
         let dir = self.preset_dir(preset);
         match fs::remove_dir_all(&dir) {
             Ok(()) => Ok(true),
@@ -188,6 +241,29 @@ fn verify_file(path: &Path, w: &WeightsFile) -> Result<()> {
     }
 }
 
+/// Whether two paths name one file (after resolving links).
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Puts `src` at `dest`: a hard link, or a copy across filesystems.
+fn place(src: &Path, dest: &Path) -> Result<()> {
+    let ctx = |what: &str| format!("cannot {what} {}", dest.display());
+    let dir = dest.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir).map_err(|e| Error::io(ctx("create the directory of"), e))?;
+    match fs::remove_file(dest) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::io(ctx("replace"), e)),
+    }
+    if fs::hard_link(src, dest).is_ok() {
+        return Ok(());
+    }
+    let tmp = dir.join(format!(".import-{}.part", std::process::id()));
+    fs::copy(src, &tmp).map_err(|e| Error::io(ctx("copy into"), e))?;
+    fs::rename(&tmp, dest).map_err(|e| Error::io(ctx("rename into"), e))
+}
+
 fn sidecar_path(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(".sha256");
@@ -232,6 +308,51 @@ mod tests {
         assert!(matches!(cache.resolve(p), Err(Error::Sha256Mismatch { .. })));
         assert!(cache.remove(p).unwrap());
         assert!(!cache.remove(p).unwrap());
+    }
+
+    #[test]
+    fn import_checks_size_and_hash_then_links_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ModelCache::new(dir.path().join("models"));
+        let p = preset("minilm-l6-22m").unwrap();
+        let src = dir.path().join("mine.gguf");
+        fs::write(&src, b"too small").unwrap();
+        let err = cache.import(p, &src).unwrap_err().to_string();
+        assert!(err.contains("9 bytes") && err.contains("pins 46226848 bytes"), "{err}");
+        // A custom entry with a known file imports it.
+        let body = crate::gguf::synthetic("bert", 8, 8, Some(1));
+        fs::write(&src, &body).unwrap();
+        let sha = sha256_file(&src).unwrap();
+        let vars = move |k: &str| match k {
+            crate::registry::MODEL_ENV => Some("https://example.org/tiny.gguf".to_string()),
+            crate::registry::MODEL_SHA256_ENV => Some(sha.clone()),
+            _ => None,
+        };
+        let custom = crate::Catalogue::resolve(&vars, Some(cache.root())).unwrap().env_model().unwrap();
+        assert_eq!(cache.state(custom), CacheState::Missing);
+        let dest = cache.import(custom, &src).unwrap();
+        assert_eq!(dest, cache.root().join("custom-tiny").join("tiny.gguf"));
+        assert_eq!((cache.state(custom), fs::read(&dest).unwrap()), (CacheState::Verified, body));
+        assert_eq!(cache.import(custom, &dest).unwrap(), dest);
+        fs::write(&src, b"another file").unwrap();
+        assert!(matches!(cache.import(custom, &src), Err(Error::Sha256Mismatch { .. })));
+    }
+
+    #[test]
+    fn a_local_custom_model_is_used_in_place_and_never_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mine.gguf");
+        fs::write(&file, crate::gguf::synthetic("bert", 8, 8, Some(1))).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let vars = move |k: &str| (k == crate::registry::MODEL_ENV).then(|| path.clone());
+        let p = crate::Catalogue::resolve(&vars, None).unwrap().env_model().unwrap();
+        let cache = ModelCache::new(dir.path().join("models"));
+        assert_eq!(cache.weights_path(p), fs::canonicalize(&file).unwrap());
+        assert_eq!(cache.state(p), CacheState::Verified);
+        assert_eq!(cache.resolve(p).unwrap(), fs::canonicalize(&file).unwrap());
+        assert!(cache.remove(p).unwrap_err().to_string().contains("used in place"));
+        assert!(cache.import(p, &file).unwrap_err().to_string().contains("nothing to import"));
+        assert!(file.exists());
     }
 
     #[test]

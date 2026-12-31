@@ -1,7 +1,7 @@
 //! llama.cpp backend through `llama-cpp-2` (RFC 0007 §4).
 //!
 //! One model per process; each [`Embedder::embed`] call creates a context
-//! (embeddings on, last-token pooling, unified KV cache, micro-batch equal
+//! (embeddings on, the preset's pooling, unified KV cache, micro-batch equal
 //! to the batch so every input fits one micro-batch), fills batches in
 //! [`batch_order`] and returns the vectors in input order. Contexts are
 //! created under a lock: llama.cpp may mutate the model while creating one.
@@ -58,10 +58,20 @@ pub struct LlamaEmbedder {
     meta: ModelMeta,
     query_prefix: String,
     document_prefix: &'static str,
+    pooling: LlamaPoolingType,
     bos: Option<LlamaToken>,
     eos: Option<LlamaToken>,
     gpu: bool,
     lock: Mutex<()>,
+}
+
+/// The llama.cpp pooling of a preset.
+fn pooling_type(pooling: Pooling) -> LlamaPoolingType {
+    match pooling {
+        Pooling::Last => LlamaPoolingType::Last,
+        Pooling::Cls => LlamaPoolingType::Cls,
+        Pooling::Mean => LlamaPoolingType::Mean,
+    }
 }
 
 impl LlamaEmbedder {
@@ -70,20 +80,21 @@ impl LlamaEmbedder {
     /// # Errors
     ///
     /// Invalid options, a model that is not a pooled embedder of the
-    /// preset's width, runtime failures.
+    /// preset's width, a GPU backend that was asked for by name and does
+    /// not initialize, runtime failures.
     pub fn load(preset: &'static Preset, weights: &Path, opts: EmbedOptions) -> Result<Self> {
         opts.output_dims(preset)?;
-        if preset.pooling != Pooling::Last {
-            return Err(Error::Invalid(format!("`{}`: only last-token pooling is wired", preset.name)));
-        }
         let backend = backend()?;
-        let gpu = !opts.cpu && backend.supports_gpu_offload();
+        let gpu = use_gpu(&opts, backend)?;
         let layers = if gpu { ALL_LAYERS } else { 0 };
         let params = LlamaModelParams::default().with_n_gpu_layers(layers);
         let model = LlamaModel::load_from_file(backend, weights, &params).map_err(runtime("cannot load model"))?;
         let width = usize::try_from(model.n_embd()).unwrap_or(0);
         if width != preset.dims {
-            return Err(Error::Runtime(format!("model width {width} differs from the preset's {}", preset.dims)));
+            return Err(Error::Runtime(format!(
+                "`{}`: the model's embedding width is {width}, its catalogue entry says {}",
+                preset.name, preset.dims
+            )));
         }
         let vocab = model.vocab();
         let bos = vocab.should_add_bos().then(|| vocab.bos());
@@ -95,6 +106,7 @@ impl LlamaEmbedder {
             meta,
             query_prefix,
             document_prefix: preset.document_prefix,
+            pooling: pooling_type(preset.pooling),
             bos,
             eos,
             gpu,
@@ -109,7 +121,8 @@ impl LlamaEmbedder {
     /// Tokenizes without special tokens, cuts to the budget of `kind`
     /// (documents: the keyed token budget; queries: their own), then adds the
     /// model's BOS / EOS (Qwen3 appends `<|endoftext|>`, which its
-    /// last-token pooling reads).
+    /// last-token pooling reads; BERT encoders wrap the text in `[CLS]` …
+    /// `[SEP]`).
     fn tokens(&self, text: &str, kind: InputKind) -> Vec<LlamaToken> {
         let mut body = self.model.vocab().tokenize(text.as_bytes(), false, false);
         let specials = usize::from(self.bos.is_some()) + usize::from(self.eos.is_some());
@@ -131,7 +144,7 @@ impl LlamaEmbedder {
             .with_n_seq_max(MAX_SEQS as u32)
             .with_kv_unified(true)
             .with_embeddings(true)
-            .with_pooling_type(LlamaPoolingType::Last)
+            .with_pooling_type(self.pooling)
             .with_n_threads(threads)
             .with_n_threads_batch(threads)
             .with_offload_kqv(self.gpu)
@@ -218,16 +231,30 @@ fn build_meta(preset: &Preset, opts: &EmbedOptions, gpu: bool) -> Result<ModelMe
 ///
 /// Invalid options or a backend that does not initialize.
 pub fn describe(preset: &Preset, opts: &EmbedOptions) -> Result<ModelMeta> {
-    let gpu = !opts.cpu && backend()?.supports_gpu_offload();
+    let gpu = use_gpu(opts, backend()?)?;
     build_meta(preset, opts, gpu)
 }
 
-fn backend_kind(gpu: bool) -> Backend {
-    match (gpu, cfg!(feature = "cuda")) {
-        (false, _) => Backend::Cpu,
-        (true, true) => Backend::Cuda,
-        (true, false) => Backend::Metal,
+/// Whether the model is offloaded: never with `cpu`, else when llama.cpp
+/// found a device.
+///
+/// # Errors
+///
+/// A GPU backend was asked for by name and none initialized.
+fn use_gpu(opts: &EmbedOptions, backend: &LlamaBackend) -> Result<bool> {
+    let gpu = !opts.cpu && backend.supports_gpu_offload();
+    if opts.require_gpu && !gpu {
+        return Err(Error::Runtime(format!(
+            "{} asks for a GPU backend, but llama.cpp found no device to offload to; \
+             use `auto` to fall back to the CPU",
+            crate::budget::BACKEND_ENV
+        )));
     }
+    Ok(gpu)
+}
+
+fn backend_kind(gpu: bool) -> Backend {
+    if gpu { crate::budget::built_gpu().unwrap_or(Backend::Metal) } else { Backend::Cpu }
 }
 
 /// Every usable core ([`crate::budget::Cores::usable`]): performance
