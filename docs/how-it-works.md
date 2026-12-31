@@ -718,12 +718,45 @@ in the function.
   - `new GreeterClient(…)` from generated gRPC code and
     `server.addService(GreeterService, {…})` give `Greeter/SayHello`.
 - **PHP**:
-  - Laravel `Route::get(…)` (also chained, `match`, `any`, `resource`,
-    inside `Route::prefix(…)->group(…)` closures), Symfony `#[Route]`
-    attributes (class prefix composed) and Slim / Lumen `$app->get('/x',
-    handler)` provide;
+  - Laravel `Route::get(…)` (also chained, `match`, `any`, `resource` /
+    `apiResource` with a literal `only` / `except`, inside
+    `Route::prefix(…)->group(…)` closures), Symfony `#[Route]` attributes
+    (class prefix composed) and Slim / Lumen `$app->get('/x', handler)`
+    provide;
+  - A Laravel route is listed on the **controller method** it names, not
+    on the route file (*Laravel routes*, below);
   - Guzzle-style `->get('/x')` / `->request('POST', …)`, the `Http::` facade
     and `CURLOPT_URL` consume.
+
+  **Laravel routes.** A route names a handler in another file, so the
+  pack reports the name (`ContractHint::handler`) and the resolver finds
+  the node:
+
+  | Route | Handler |
+  |---|---|
+  | `'Api\StateController@zip'` | `<namespace>\Api\StateController::zip`; a leading `\` is a full name |
+  | `[StateController::class, 'zip']`, `['uses' => '…@zip']` | the class through the file's `use`s |
+  | `StateController::class`, `'StateController'` | `::__invoke` |
+  | `'zip'` inside `Route::controller(X::class)->group(…)` | `X::zip` |
+  | `Route::resource('photos', X::class)` | `X::index`, `store`, `show`, `update`, `destroy`, `create`, `edit` (`apiResource`: no `create` / `edit`) |
+
+  - The namespace is the one of the groups around the route
+    (`Route::namespace('Api')`, `['namespace' => 'Api']`) under the one
+    the route file is **mounted** with: a provider's
+    `Route::prefix('api')->namespace($this->namespace)->group(base_path('routes/api.php'))`
+    (`$this->namespace` read from the class's `$namespace` property; no
+    property, no namespace, as in Laravel 8+), a `require` inside a group,
+    `$this->loadRoutesFrom(…)`, `->withRouting(api: …, apiPrefix: …)`. The
+    mount's prefix goes in front of the route paths.
+  - A route file nothing mounts keeps its paths, `/api` first for
+    `routes/api.php`; a relative handler then resolves as written, else as
+    the only class whose name ends with it.
+  - The row's `path` and `line` stay the route declaration; its symbol is
+    the method (own or inherited), or the class when the method comes from
+    vendor code. The declaration also `REFERENCES` the handler (`contract`,
+    0.9), so the method's references show where it is routed.
+  - A closure, a variable, an interpolated string or a namespace that is
+    not literal give no handler: the row stays on the route file.
 - **Go** (router or client imported in the file; generated files skipped):
   - `net/http` `HandleFunc` / `Handle("GET /x")`, gin / echo `r.GET`, chi /
     fiber `r.Get`, gorilla `.HandleFunc(…).Methods(…)` provide (group,
@@ -1099,14 +1132,19 @@ PHP references use the same rungs with PHP receivers:
 | global fallback (`import_resolved`) | unqualified function / constant not in the current namespace (`helper()` → global `helper`) | 0.90 |
 | autoload file (`import_resolved`) | class not indexed under that name, found in the file Composer maps it to | 0.80 |
 | static member (`import_resolved`) | `User::find()`, `Status::Active`, `Config::$cache` (through parents, traits, interfaces) | 0.85 |
-| typed receiver (`type_resolved`) | `$user->save()` / `$this->repo->find()` with a declared class (§4.2) | 0.85 |
+| typed receiver (`type_resolved`) | `$user->save()` / `$this->repo->find()` with a declared class (§4.2); `$this->repo` also when the property is declared with a class type in a base class of another file | 0.85 |
 | `$this` / `self` / `static` / `parent` (`type_resolved`) | as `self` / `super` above | 0.90 / 0.85 |
 | unique method (`heuristic`) | any other receiver | 0.50 |
 
 A PHP name outside the project (a vendor namespace such as `Illuminate\…`
 in an application, `\DateTime`) is external or builtin; a member missing
 from a class that extends, uses or implements vendor code (an Eloquent
-model's `where`, a test's `assertSame`) is external too.
+model's `where`, a test's `assertSame`) is external too, and so is an
+unqualified function the project does not declare (`view()`, `config()`:
+framework helpers). A vendor class is never matched to a project file that
+only shares its name (`Illuminate\Http\Request` is not
+`app/Http/Request.php`). `rueca index` prints the three counts apart:
+resolved, outside the project (external, builtin), unresolved.
 
 Java references go through the same ladder with the RFC 0003 rules on:
 
