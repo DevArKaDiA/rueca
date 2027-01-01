@@ -419,6 +419,63 @@ with the upstream license; `rueca models pull` downloads it
 | `RUECA_MODELS_FILE` | TOML file of extra catalogue entries | unset |
 | `RUECA_EMBED_SWITCH_COVERAGE` (`switch_coverage`) | Share of the symbols a newly chosen model must cover before its vectors are published | `1.0` (complete) |
 
+**A reranker, if you want one** (RFC 0007 §7.5). A second model can read
+the question with each of the first 50 candidates and reorder them. It is
+**off by default**, it is the deployer's switch (a tool call cannot turn
+it on), and with it off answers do not change by a byte.
+
+```sh
+rueca models import qwen3-reranker-0.6b-q8 Qwen3-Reranker-0.6B-Q8_0.gguf   # a conversion you make: how it works, §10
+RUECA_RERANK=1 rueca mcp
+```
+
+Measured, so that you can decide (S1 calibration split, File Acc@5 /
+Function Acc@10, issue text as the question; M4 Pro):
+
+| Ranking | Quality | A question costs (warm server, p50 / p95) |
+|---|---:|---:|
+| Rueca lexical | 77.7 / 64.1 | 0.3 / 0.7 ms |
+| lexical + `qwen3-reranker-0.6b-q8` | 79.8 / 66.5 | 12.3 / 15.2 s on the CPU (4 threads) |
+| hybrid (`qwen3-0.6b-q8`) | 82.9 / 70.1 | 65 / 80 ms |
+| hybrid + `qwen3-reranker-0.6b-q8` | 83.4 / 70.1 | 9.4 / 12.6 s on the CPU (4 threads); 4.5 / 5.7 s with 9; 1.5 / 1.9 s on Metal |
+
+**With the one reranker in the catalogue, the project does not recommend
+it**: over hybrid search it gains nothing that can be told from zero, and
+a question goes from 65 ms to about 10 s. It helps a lexical index a
+little (Function Acc@10 +2.4), less than embedding does. The stage is
+there for a stronger reranker of your own: a `[[model]]` with `role =
+"reranker"` in `RUECA_MODELS_FILE`, or a rerank server.
+
+**Another machine can do the embedding, with your permission** (RFC 0007
+§18.6). Nothing leaves the process unless `<store>/rueca.toml` says
+`[retrieval] allow_remote = true`; no environment variable sets it, so a
+stray URL or API key never sends code out.
+
+- **An accelerator endpoint**: an OpenAI-compatible server (`/v1/embeddings`:
+  llama-server, vLLM, TEI) holding the weights of your preset, usually
+  on a GPU box. It embeds the documents while indexing; questions are
+  still embedded here. Before it embeds anything, Rueca sends it eight
+  fixed texts and compares the vectors with the local model's: a server
+  with other weights is refused.
+- **A reranker endpoint**: a Cohere-shaped `/v1/rerank` server, in place
+  of local reranker weights. The question goes to it with the candidates.
+- **Provider presets**: `--embed=remote:voyage/voyage-code-3`,
+  `remote:openai/…`, `remote:gemini/…`, and Voyage or Cohere rerankers,
+  with the provider's API key. A provider has no local weights, so **the
+  question goes to the provider too**: the one exception to "questions
+  stay on your machine", and every such answer says so
+  (`"remote": ["query"]`). These clients are tested against local fakes
+  only; the project has never called a real provider.
+
+| Variable (or `[retrieval]` key) | Meaning | Default |
+|---|---|---|
+| `RUECA_RERANK` (`rerank`) | Turn the reranker stage on (`1`, or a reranker preset) | off |
+| `RUECA_RERANK_PRESET` (`rerank_preset`) | The reranker: a preset, `custom:<name>`, or `remote:voyage/rerank-2.5`, `remote:cohere/rerank-v3.5` | the first reranker with weights in the cache |
+| `RUECA_RERANK_K` (`rerank_k`) | Candidates it scores, 1–200 | 50 |
+| `RUECA_RERANK_ENDPOINT`, `_MODEL`, `_KEY` | A `/v1/rerank` server, the model it expects, an optional bearer token; needs `allow_remote` | unset |
+| `RUECA_EMBED_ENDPOINT`, `_MODEL`, `_KEY` | A `/v1/embeddings` server with your preset's weights, for indexing; needs `allow_remote` | unset |
+| (`allow_remote`, file only) | Whether code and questions may leave the process; `rueca-org.toml` takes it too and decides for its organization | `false` |
+
 **What it costs.** On an M4 Pro (10 performance cores), indexing Rueca
 itself (15,951 symbols, 2.4 M tokens) takes 9 min with Metal (4,380
 tokens/s) and about 27 min on the CPU alone (9 threads, 1,450 tokens/s),
@@ -682,7 +739,7 @@ absolute floors and aspirational targets).
 | **Quality bar** | Benchmark rebuilt for trustworthy numbers; every language but SQL `stable` against the floors of [RFC 0004](docs/rfcs/0004-quality-and-benchmark.md) | ✅ done, Rust included; SQL is `preview` |
 | **Agent responses** | Pinned ids, snapshot envelope, `ref` and multi-repo queries, collapse across refs, compact output, tokens per correct answer ([RFC 0005](docs/rfcs/0005-agent-responses.md)) | ✅ landed (pinned ids, envelope, multi-repo, compact output, token metric; other refs with `--ref` and collapse across refs, in local mode and over an organization) |
 | **First public release** | `0.1.0` on crates.io and GitHub Releases | ✅ `0.2.0-alpha.1` published; `0.2.0` follows |
-| **Retrieval** | Semantic search inside `search_symbols` ([RFC 0007](docs/rfcs/0007-semantic-search.md)): Qwen3-Embedding presets (default `qwen3-0.6b-q8`), weights downloaded only on request; vectors keyed by content hash, cached in the store and reused across branches, refs, worktrees and repositories; BM25 and an exhaustive int8 vector scan fused by a convex combination (min-max, α 0.5, N 100); opt-in locally | 🚧 phases 0–1 landed (`rueca-embed`, `rueca models`, `rueca embed`, `rueca index --embed` / `RUECA_EMBED`, `search_symbols` `mode` and `retrieval`, the bench's vector and hybrid arms), and the first two parts of the CPU-first amendment (RFC 0007 §18): CPU by default with an optional GPU, a core reserve for the query path, resumable indexing with an ETA and coverage in answers; a model registry (encoder presets, custom models by environment, switching models without a lexical gap, `rueca vectors gc`). Next: rerankers and endpoints, embedding in service mode, then graph expansion and the centrality prior |
+| **Retrieval** | Semantic search inside `search_symbols` ([RFC 0007](docs/rfcs/0007-semantic-search.md)): Qwen3-Embedding presets (default `qwen3-0.6b-q8`), weights downloaded only on request; vectors keyed by content hash, cached in the store and reused across branches, refs, worktrees and repositories; BM25 and an exhaustive int8 vector scan fused by a convex combination (min-max, α 0.5, N 100); opt-in locally | 🚧 phases 0–1 landed (`rueca-embed`, `rueca models`, `rueca embed`, `rueca index --embed` / `RUECA_EMBED`, `search_symbols` `mode` and `retrieval`, the bench's vector and hybrid arms), and the first three parts of the CPU-first amendment (RFC 0007 §18): CPU by default with an optional GPU, a core reserve for the query path, resumable indexing with an ETA and coverage in answers; a model registry (encoder presets, custom models by environment, switching models without a lexical gap, `rueca vectors gc`); an optional reranker stage, accelerator and reranker endpoints behind a weights probe, provider presets, all off by default and behind `allow_remote`. Next: embedding in service mode, then graph expansion and the centrality prior |
 | **Precision layer** | Optional compiler-grade edges imported from SCIP indexes | 🗺️ planned |
 | **Service mode** | One container, segments in object storage, MCP over HTTP, organization-wide indexing, embeddings on CPU with an optional GPU ([RFC 0008](docs/rfcs/0008-service-mode.md)): one image with `query` / `indexer` roles, per-repository catalogs and packs written by compare-and-swap (no lock, no database), stateless Streamable HTTP with OIDC or static tokens and deny-by-default visibility, webhooks as hints over adaptive polling, child-process isolation per ref, retention for branches and PRs | 🚧 phases 0–2 landed (`rueca-storage`: memory / file / S3-compatible stores with compare-and-swap; `rueca-service`: publish, pull, generations, garbage collection, jobs and leases, reconciler, updater; `rueca serve`: the query role — stateless MCP over HTTP, static tokens and OIDC, visibility rules, deadlines, rate limits, health and metrics — and the indexer role — git mirrors with filtered fetches, `index-worker` child processes, webhooks for GitHub / GitLab / Bitbucket, adaptive polling, pull-request lifecycle; the container image); next: phase 3 — `embed` jobs on CPU indexers (a GPU or an endpoint optional) and inventory discovery, after RFC 0007 §18 lands |
 | **Organization graph** | Per-repository graphs stay the unit; one organization graph on top with a single symbol index, cross-repository edges (packages, then contracts) and scoped queries; local `--org` first ([RFC 0006](docs/rfcs/0006-org-graph.md)) | ✅ phases 1–4 landed (organization symbol index, scoped queries, local `--org`, repository routing, cross-repository package edges, Cargo included; refs / branches / PRs over the organization with `--ref` and `refs = [...]`, collapse across refs; contracts: HTTP / OpenAPI / protobuf-gRPC edges across repositories, `list_contracts`) |

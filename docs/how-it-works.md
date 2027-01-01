@@ -2319,6 +2319,7 @@ gaps show up on real repositories.
 | Tools | `rueca-query` | `src/tools.rs` |
 | MCP protocol layer, stdio / CLI | `rueca-mcp`, `rueca` | [`docs/mcp-protocol.md`](mcp-protocol.md), `RuecaServer::handle` (`src/protocol.rs`), `serve_stdio`, `src/main.rs` |
 | Embedding presets, weights cache, llama.cpp runtime; `rueca models`, `rueca embed` | `rueca-embed`, `rueca` | crate docs, `src/presets.rs`, `src/backend/llama.rs`; `src/models.rs`, `src/embed.rs` |
+| Reranker stage, endpoints, provider presets, `allow_remote` | `rueca-embed`, `rueca-query` | `src/rerank.rs`, `src/backend/rerank.rs`, `src/endpoint.rs`, `src/provider.rs`, `remote_gate` in `src/config.rs`; `rueca-query/src/rerank.rs` |
 
 ## 10. Embeddings (RFC 0007)
 
@@ -2332,7 +2333,7 @@ as before. Graph expansion, a centrality prior and the reranker (phase
 2), organization scope and service mode (phase 3) are follow-ups.
 
 **The CPU-first amendment** (RFC 0007 §18, 2026-12-26) is built in four
-parts. Two are in.
+parts. Three are in; embedding in service mode is the fourth.
 
 - *CPU-first runtime* (below): a thread budget with a core reserve and a
   lower priority for bulk embedding, queries embedded on the CPU, a
@@ -2342,13 +2343,20 @@ parts. Two are in.
   role and a tier per entry, the deployer's own models by environment,
   switching models without a lexical gap, `rueca vectors gc`, GPU
   backends by name.
+- *Rerankers* and *Endpoints and providers* (below): an optional second
+  stage that reorders the first candidates, an OpenAI-compatible server
+  that embeds in place of the local runtime once a probe showed it holds
+  the same weights, provider APIs, and the one switch, `allow_remote`,
+  without which nothing leaves the process.
 
 Still **planned, not built**: rerankers and endpoints, and embedding in
 service mode.
 
-**Crate.** `rueca-embed` owns presets, weights and the runtime behind one
-trait, `Embedder` (`embed` of a batch of documents and queries into
-L2-normalized vectors, `model_key`, `dims`, `meta`, `token_count`).
+**Crate.** `rueca-embed` owns presets, weights and the runtime behind two
+traits: `Embedder` (`embed` of a batch of documents and queries into
+L2-normalized vectors, `model_key`, `dims`, `meta`, `token_count`,
+`kept_text`) and `Reranker` (`rerank(query, docs)` into one score per
+document; *Rerankers* below).
 `hashing::HashingEmbedder` is a deterministic bag-of-words embedder for
 tests (no weights, keys from a fake model hash, optional query synonyms).
 
@@ -2494,6 +2502,7 @@ rueca models pull qwen3-0.6b-q8       # download and verify
 rueca models import minilm-l6-22m all-MiniLM-L6-v2-F16.gguf   # register a local copy (checked against the pinned sha256)
 rueca models path qwen3-0.6b-q8       # where the file lives
 rueca models rm qwen3-0.6b-f16
+rueca models import qwen3-reranker-0.6b-q8 Qwen3-Reranker-0.6B-Q8_0.gguf   # the reranker's conversion (*Rerankers*)
 rueca vectors gc --dry-run            # vector cache directories no snapshot uses
 rueca embed --info                    # the audit record of the default preset (no model load; load_ms: null)
 rueca embed --text "where is login handled?" --query
@@ -2912,6 +2921,235 @@ once), so switching back within a day costs nothing. Under
 `RUECA_VECTOR_DIR`, which other stores may share, only a directory named
 with `--key` is deleted. `--dry-run` reports.
 
+**Rerankers** (RFC 0007 §7.5). A second stage, **off by default in
+every mode**: `RUECA_RERANK=1` (or `[retrieval] rerank = true`) turns it
+on for a process that answers queries (`rueca mcp`, `rueca query`, `rueca
+serve`). The first stage answers from the top, a cross-encoder reads the
+query with each of the first K candidates, and those K take its order.
+
+| Variable (`[retrieval]` key) | Meaning | Default |
+|---|---|---|
+| `RUECA_RERANK` (`rerank`) | Turns the stage on: `1` / `true` / `on` / `yes`, or a reranker preset name | off |
+| `RUECA_RERANK_PRESET` (`rerank_preset`) | The reranker (does not turn the stage on) | the first reranker of the catalogue whose weights are in the cache |
+| `RUECA_RERANK_K` (`rerank_k`) | Candidates it scores, 1–200 | 50 |
+
+- **It is the deployer's.** `search_symbols` takes no argument for it: a
+  caller cannot spend seconds of a CPU the deployer did not grant. With
+  the stage off nothing of it runs, no model is loaded, and answers are
+  the first stage's byte for byte (`off_by_default_and_byte_equal`, and
+  202 `rueca query` calls compared between `main` and this code).
+- **Every mode.** `lexical`, `hybrid` and `semantic` rankings are
+  reranked alike; `retrieval.mode` still names the first stage, and
+  `retrieval.reranker` = `{"model", "k"}` says that the stage ran.
+- **Candidate text**: the symbol's canonical text (the text its vector
+  embeds, `rueca_segment::canonical`) cut to 256 tokens, rebuilt from the
+  content packs at query time (`Segment::canonical_texts`).
+- **Final order**: the reranker's for the first K (ties keep the
+  first-stage order), the first stage's below. A reranked candidate's
+  score is the reranker's relevance `p ∈ [0, 1]`; a candidate below K
+  keeps its first-stage score scaled under half the lowest reranked `p`,
+  so scores stay monotone with the order. Paging reads that one ranking.
+- **Where it runs**: on the query budget (*CPU-first runtime*), the CPU
+  with `min(4, usable cores)` threads unless
+  `RUECA_EMBED_QUERY_BACKEND=auto` and `RUECA_EMBED_QUERY_THREADS` say
+  otherwise. It is loaded once per process, on the first reranked call.
+- **When it cannot run** (no weights, a setting out of range, a preset
+  that is an embedder, a runtime failure), the first-stage order is kept
+  and `retrieval.warnings` says why; a failed load is remembered for the
+  process. The stage checks the call's deadline before it starts and is
+  not interrupted once started.
+
+*The model.* `qwen3-reranker-0.6b-q8` is Qwen3-Reranker-0.6B (Apache-2.0),
+a causal language model asked whether a document meets a query; its score
+is `softmax(logit("yes"), logit("no"))[yes]` after the model card's chat
+prompt. llama.cpp's converter keeps the `yes` and `no` rows of the output
+head as a two-way classifier and sets rank pooling, so a pooled read is
+`[p(yes), p(no)]` (`rueca_embed::backend::rerank`). Per call the shared
+prefix (system turn, instruction, query, `<Document>:`) is decoded once;
+each chunk of documents copies its KV cells and decodes only its own
+tokens. Against `transformers` in float32 on 6 queries × 5 code documents
+every ranking is equal and the probabilities agree (Pearson r > 0.98 on
+log-odds; `cargo test -p rueca-embed --test rerank` with
+`RUECA_EMBED_TESTS=1`).
+
+The file is a Rueca conversion that is **not published yet**: the preset
+is `unavailable`, `rueca models pull` says so, and a local conversion is
+registered with `rueca models import`, which checks the pinned sha256. It
+is reproducible (two runs, the same file):
+
+```sh
+# llama.cpp at the commit llama-cpp-2 0.1.161 vendors (converter only)
+git init llama.cpp && cd llama.cpp
+git remote add origin https://github.com/ggml-org/llama.cpp.git
+git sparse-checkout set --no-cone /convert_hf_to_gguf.py /conversion/ /gguf-py/
+git fetch --depth 1 --filter=blob:none origin d81235049384534c167caea52b85a694f6103d14 && git checkout FETCH_HEAD
+cd ..
+# Qwen/Qwen3-Reranker-0.6B at revision e61197ed45024b0ed8a2d74b80b4d909f1255473 (README.md included)
+mkdir Qwen3-Reranker-0.6B && cd Qwen3-Reranker-0.6B
+for f in README.md config.json generation_config.json merges.txt tokenizer.json tokenizer_config.json vocab.json model.safetensors; do
+  curl -sSfLO https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/resolve/e61197ed45024b0ed8a2d74b80b4d909f1255473/$f
+done
+cd ..
+uv run --no-project --with torch --with transformers --with numpy --with sentencepiece --with safetensors \
+  python llama.cpp/convert_hf_to_gguf.py Qwen3-Reranker-0.6B --outtype q8_0 --outfile Qwen3-Reranker-0.6B-Q8_0.gguf
+# 639,153,376 bytes, sha256 def2f55d8729597c9456a441f9cc7781bbbbc1ac5ce8592a404a7575e30dd81e
+rueca models import qwen3-reranker-0.6b-q8 Qwen3-Reranker-0.6B-Q8_0.gguf
+```
+
+A reranker of your own is a `[[model]]` entry of `RUECA_MODELS_FILE` with
+`role = "reranker"`, chosen with `RUECA_RERANK_PRESET=custom:<name>`. The
+runtime reads Qwen3-Reranker's format: a GGUF with the two-way classifier
+head the converter writes (the 4B and 8B convert the same way). Another
+architecture is served through an endpoint (below).
+
+*What it costs and what it gives* (`docs/decisions.md`, 2027-01-01).
+On the S1 calibration split (193 instances, File Acc@5 / Function
+Acc@10), with the default embedder:
+
+| Ranking | issue text | keywords |
+|---|---:|---:|
+| Rueca lexical | 77.7 / 64.1 | 75.1 / 52.7 |
+| lexical, reranked (K 50) | 79.8 / 66.5 | 76.7 / 55.1 |
+| hybrid `qwen3-0.6b-q8` | 82.9 / 70.1 | 75.6 / 55.1 |
+| hybrid, reranked (K 50) | 83.4 / 70.1 | 74.1 / 56.9 |
+| hybrid, reranked (K 20) | 83.4 / 70.7 | 75.1 / 56.9 |
+
+- **Over hybrid search this reranker changes nothing that can be told
+  from zero** (Function Acc@10 +0.0 on the issue text, interval −3.0 …
+  +3.0), and it orders the first results a little worse (file MRR 70.1 →
+  67.2). Over the lexical ranking it adds +2.4 to Function Acc@10
+  (+0.6 … +4.8), and stays below hybrid search without it.
+- **The gate of RFC 0007 §7.5 does not hold** (Function Acc@10 +3 points
+  with File Acc@5 down by at most one instance), so **the project does
+  not recommend turning the stage on with this model**. The stage is
+  there for a stronger reranker: a converted 4B as a custom model, or an
+  endpoint.
+- **A reranked call costs seconds.** On an M4 Pro, warm server, K 50:
+
+  | Reranker runs on | hybrid, reranked p50 / p95 | stage off |
+  |---|---:|---:|
+  | CPU, 4 threads (the default) | 9.4 / 12.6 s | 65 / 80 ms |
+  | CPU, 9 threads | 4.5 / 5.7 s | 41 / 43 ms |
+  | CPU, 4 threads, K 20 | 3.5 / 4.7 s | 59 / 64 ms |
+  | Metal | 1.5 / 1.9 s | 44 / 46 ms |
+
+**Endpoints and providers** (RFC 0007 §18.6). Everything above runs in
+the process. Three things can send text out of it, and all three need the
+same permission.
+
+| What | Variables | What leaves the process | Queries |
+|---|---|---|---|
+| Accelerator endpoint | `RUECA_EMBED_ENDPOINT`, `_MODEL`, `_KEY` | the text of the symbols being embedded, while indexing | embedded locally |
+| Reranker endpoint | `RUECA_RERANK_ENDPOINT`, `_MODEL`, `_KEY` | each query and the text of its first K candidates | sent with the candidates |
+| Provider preset | `--embed=remote:<provider>/<model>`, `RUECA_RERANK_PRESET=remote:…`, the provider's API key | the text of every embedded symbol, then every query; or each query with its candidates | **sent to the provider** |
+
+*`allow_remote`.* `[retrieval] allow_remote = true` in `<store>/rueca.toml`
+is the one switch for all three (`rueca_embed::remote_gate`). It is
+`false` unless the file says otherwise, and **no environment variable
+sets it**: a URL or an API key in the environment never sends code out by
+itself.
+
+- `rueca index` refuses an endpoint or a `remote:` preset before it reads
+  a file: `RUECA_EMBED_ENDPOINT would send the text of every embedded
+  symbol to http://gpu-box:8080, and allow_remote is false: nothing was
+  sent. To allow it, set [retrieval] allow_remote = true in
+  <store>/rueca.toml; to keep everything on this machine, unset
+  RUECA_EMBED_ENDPOINT`.
+- `rueca-org.toml` takes the same key, and for `rueca index --org` it
+  decides whatever the store's file says: an organization file with
+  `allow_remote = false` forbids it, one with `true` allows it, one
+  without the key defers to the store.
+- A process that answers queries reads the store's key. A reranker
+  endpoint or a provider that is not allowed leaves the first-stage (or
+  lexical) answer, and `retrieval.warnings` carries the same message.
+- An answer that used one says so: `retrieval.remote` holds `"query"`
+  and / or `"rerank"` (`docs/tools.md`).
+- Bearer tokens and API keys are never printed: errors and records show
+  scheme, host and port of an endpoint only.
+
+*Accelerator endpoint.* An OpenAI-compatible server (`POST
+/v1/embeddings`: llama-server, vLLM, TEI) that holds the weights of a
+catalogue model the machine also has as a file, typically on a GPU box.
+
+```sh
+# <store>/rueca.toml: [retrieval] allow_remote = true
+RUECA_EMBED_ENDPOINT=http://gpu-box:8080 RUECA_EMBED_ENDPOINT_MODEL=qwen3-embedding-0.6b \
+  rueca index --embed
+```
+
+- **The probe.** Before anything is embedded, eight fixed texts (code in
+  five languages, prose, a two-character input, and one longer than any
+  token budget) are embedded both ways, and the endpoint is refused
+  unless the mean cosine of the pairs is at least **0.99**
+  (`rueca_embed::endpoint`). A server with other weights, another pooling
+  or a missing end-of-text token fails it; a server that answers another
+  width fails before that. With real weights (`minilm-l6-22m`), a server
+  holding the same file passes, and one holding `granite-small-47m`, a
+  different model of the same 384 dimensions, is refused at a mean cosine
+  of 0.007 (`the_probe_tells_the_presets_weights_from_another_models`).
+- **The local file is still needed**: it embeds the probe's texts,
+  decides what a token budget keeps, and is what queries use. Only the
+  prefix of a document that the local tokenizer keeps within the budget
+  is sent (`Embedder::kept_text`), so the server never embeds more than
+  the local runtime would.
+- **The vectors are the preset's.** They take its embed key and mix in
+  the cache with the ones the local runtime computes; the audit record
+  and the progress record say `backend: "endpoint"`. A failed probe
+  leaves the snapshot lexical and `rueca status` shows the reason.
+- Requests hold up to 64 documents (16,384 tokens as the local tokenizer
+  counts), are retried on 429, 5xx and transport errors (5 attempts,
+  exponential backoff or the answer's `Retry-After`), and a 4xx fails at
+  once with the server's message.
+- **Checked against llama-server** (llama.cpp b13893, `--embedding
+  --pooling last`, the `qwen3-0.6b-q8` file, Metal): the probe's mean
+  cosine rounds to 1.0000, the 1,277 symbols of a repository embed in
+  36 s, and 12 semantic questions rank the same symbols in the same order
+  as with locally embedded vectors (scores within 0.002). vLLM and TEI
+  were not run *(unverified)*.
+
+*Reranker endpoint.* A Cohere-shaped rerank API: `POST <url>/v1/rerank`
+with `{"model", "query", "documents", "top_n"}`, answered by `results`
+(or `data`) rows of `index` and `relevance_score`, or a bare array of
+`index` and `score`. `RUECA_RERANK_ENDPOINT` replaces the local weights
+(setting it with `RUECA_RERANK_PRESET` is an error), has no probe (there
+is nothing local to compare with), and its reranker is named
+`endpoint:<model>` in answers. A base URL that already ends in `/v1` or
+`/rerank` is used as given.
+
+- **Checked against llama-server** (llama.cpp b13893, `--reranking` with
+  the Qwen3-Reranker file): the request is accepted and the answer read,
+  and answers carry `"remote": ["rerank"]`.
+- **The order is the server's.** An endpoint applies its own prompt and
+  its own cut, not the local preset's instruction and 256 tokens: on 8
+  questions that server shared 65% of the local preset's first five.
+- TEI was not run. Its documented `/rerank` route takes `texts`, not
+  `documents`, so it is not expected to accept this request
+  *(unverified)*; vLLM documents the Cohere shape *(unverified)*.
+
+*Provider presets.* `remote:<provider>/<model>` names a model behind a
+provider's API: `voyage` (embeddings and rerank, `VOYAGE_API_KEY`),
+`openai` (embeddings, `OPENAI_API_KEY`), `gemini` (embeddings,
+`GEMINI_API_KEY`), `cohere` (rerank, `COHERE_API_KEY`). `rueca models
+list` shows the ones RFC 0007 §3.5 compared; any other model of those
+providers works by name. Amazon Bedrock is not implemented (SigV4).
+
+- **The exception.** A provider has no local weights, so the query is
+  embedded by the provider too. It is the one case where a query leaves
+  the machine to be embedded; `rueca index` warns when it starts, and
+  every such answer carries `"remote": ["query"]`.
+- The embed key hashes provider, model, API version, width, text builder
+  version and token budget (`EmbedKey::remote`), in a domain of its own:
+  it never equals a local model's. A provider that changes weights behind
+  a name is not detected, and there is nothing to probe against.
+- `RUECA_VOYAGE_BASE_URL`, `RUECA_OPENAI_BASE_URL`, `RUECA_GEMINI_BASE_URL`
+  and `RUECA_COHERE_BASE_URL` point a provider's client at a proxy or a
+  gateway.
+- **Never exercised against a real provider.** The project's tests and
+  bench send nothing to one: each client is checked against a local fake
+  of the API (request shape, authentication header, batching, retries,
+  normalization). Their quality is not measured; their tier is
+  `unmeasured`.
+
 **Enabling it.** Semantic search is **off unless an argument or the
 environment enables it**:
 
@@ -2934,6 +3172,10 @@ dims = 1024                # width stored in segments
 alpha = 0.5                # BM25 weight of the hybrid fusion
 fusion_n = 100             # candidates per list
 normalization = "minmax"   # or "theoretical"
+rerank = false             # the reranker stage (*Rerankers*)
+rerank_k = 50              # candidates it scores
+rerank_preset = "qwen3-reranker-0.6b-q8"
+allow_remote = false       # endpoints and `remote:` presets (*Endpoints and providers*)
 ```
 
 `RUECA_FUSION_ALPHA`, `RUECA_FUSION_N` and `RUECA_FUSION_NORM` override the
@@ -2949,7 +3191,9 @@ bench measures partial coverage with it (`RUECA_BENCH_VECTOR_MASK`).
 take the embedder from the caller, and the tests pass the deterministic
 `rueca_embed::hashing::HashingEmbedder`; the production entry points
 (`index_worktree`, `Engine::new`) always use the presets. Tests against
-real weights run only with `RUECA_EMBED_TESTS=1`.
+real weights run only with `RUECA_EMBED_TESTS=1`. Endpoints and providers
+are tested against a one-thread HTTP server on a loopback port
+(`crates/rueca-embed/tests/common`): no test calls a real one.
 
 **Fallback runtime.** RFC 0007 §4.2 names `fastembed` (candle) as the
 fallback should the llama.cpp build break cargo-dist or the size budget.

@@ -6,15 +6,18 @@
   vector cache, `vectors.*` components, `search_symbols` `mode` and
   `retrieval`, the bench's hybrid arm). The owner's decisions of
   2026-11-24 (§0) set the defaults; phases 2–3 are follow-ups (§12).
-  Of the CPU-first amendment (§0.1, §18), **PRs A and B of §18.9 are
+  Of the CPU-first amendment (§0.1, §18), **PRs A, B and C of §18.9 are
   implemented**. A: thread budget, priority, CPU query embedder, resumable
   progress with an ETA, `retrieval.coverage`, publication that keeps
   existing vectors. B: the model registry (encoder presets, roles and
   tiers, custom models by environment), switching models without a
   lexical gap, `rueca vectors gc`, the named GPU backends, the
-  partial-coverage measurement. PRs C and D are design only
+  partial-coverage measurement. C: the reranker stage (off by default;
+  its gate does not hold for the one preset), accelerator and reranker
+  endpoints with a weights probe, provider presets, `allow_remote`. PR D
+  is design only
 - **Created:** 2026-11-16
-- **Updated:** 2026-12-31
+- **Updated:** 2027-01-01
 - **Amended:** 2026-12-26 — CPU first and GPU optional, a core reserve for
   the query path, resumable indexing with an ETA and visible coverage, a
   model registry chosen by environment (§0.1, §18); 2026-12-27 — the
@@ -22,7 +25,9 @@
   implemented, with its measurements and what it changed in §18 (§18.11);
   2026-12-31 — PR B implemented, with its measurements and what it
   changed in §18 (§18.12); 2027-01-01 — the encoder conversions published
-  in `DevArKaDiA/rueca-models`, their presets `available` (§18.5, §18.12)
+  in `DevArKaDiA/rueca-models`, their presets `available` (§18.5, §18.12);
+  PR C implemented, with its measurements and what it changed in §3.5,
+  §7.5, §8 and §18 (§18.13)
 - **Depends on:** [RFC 0001](0001-architecture.md) (§8 storage, §11 query engine), [RFC 0004](0004-quality-and-benchmark.md) (metrics,
   calibration split), [RFC 0005](0005-agent-responses.md) (envelope), [RFC 0006](0006-org-graph.md) (org index, routing)
 - **Amends:** [RFC 0001](0001-architecture.md) §8.1 item 5, §11.3, §19 open question 3; [RFC 0002](0002-building-blocks.md) §2
@@ -292,6 +297,12 @@ meet the CoIR sanity row of §11.2.
 > accelerator endpoint for a catalogue model (`RUECA_EMBED_ENDPOINT`):
 > bulk texts go to it, queries stay on the local CPU. Provider presets
 > remain the opt-in exception. `allow_remote` is unchanged.*
+>
+> *Amended 2027-01-01 (§18.13): `allow_remote` is also a key of the
+> store's `rueca.toml`, and a repository outside any organization needs it
+> too; naming a preset or a URL is no longer enough. The providers as
+> built are `voyage`, `openai`, `gemini` and `cohere` (rerank); Bedrock
+> is not implemented.*
 
 Opt-in, mainly for service mode. The embed key (§5.4) uses provider,
 model, version string and dimensions instead of a file hash, and Rueca
@@ -773,6 +784,11 @@ query-independent centrality prior as a localization gain; the evidence of
 > every mode, service mode included, and chosen by `RUECA_RERANK` and
 > `RUECA_RERANK_PRESET`. The gate below decides what the project
 > recommends, not what a deployer may enable.*
+>
+> *As built 2027-01-01 (§18.13): the stage is the deployer's alone, with
+> no `rerank` argument on the tool; only `qwen3-reranker-0.6b-q8` is in
+> the catalogue; the gate was read on the calibration split and does not
+> hold for it, so the project does not recommend turning it on.*
 
 **Owner's decision** (2026-11-17): a cross-encoder over the top ~50, with
 the embedder's preset logic, **off by default in local mode**; phase 2
@@ -875,6 +891,12 @@ error.
 | `mode` | `"hybrid"` \| `"lexical"` \| `"semantic"` | `hybrid` when the selected snapshots have vectors for the active model key and the model loads; else `lexical` |
 | `rerank` | bool | from configuration: `false` locally; service mode per §7.5 |
 
+> [!NOTE]
+> *Amended 2027-01-01 (§18.13): `rerank` is not an argument. The stage is
+> turned on by the deployer (`RUECA_RERANK`, `[retrieval] rerank`): it
+> costs seconds of CPU per call, which a caller must not be able to spend.
+> The tool's schema is the one phase 1 shipped.*
+
 The description (`DESC_SEARCH_SYMBOLS`, `docs/tools.md`) says questions
 and issue text are welcome. Arguments are validated strictly, so older
 binaries reject `mode`; the bench drops it for them.
@@ -886,7 +908,11 @@ binaries reject `mode`; the bench drops it for them.
 > and, locally, `eta_s` (implemented by PR A, §18.11). Amended 2026-12-31
 > (§18.5, §18.12): during a model switch it gains `switch` = `{"model",
 > "coverage", "eta_s"}`, the model being embedded; `model` and `coverage`
-> keep describing the vectors the answer used.*
+> keep describing the vectors the answer used. Amended 2027-01-01
+> (§18.13): `reranker` = `{"model", "k"}` when the stage ran (in place of
+> the boolean `rerank` below), and `remote` = `["query"]`, `["rerank"]` or
+> both when the query left the machine to be embedded by a provider or
+> reranked by an endpoint or a provider; both are omitted otherwise.*
 
 `search_symbols` responses gain one field (RFC 0005 §4):
 
@@ -1722,8 +1748,10 @@ symbols.
 | `granite-small-47m` | embedder | measured; available (Rueca conversion, `DevArKaDiA/rueca-models`) | 15,964 | 21 min |
 | `minilm-l6-22m` | embedder | measured; available (Rueca conversion, `DevArKaDiA/rueca-models`) | 34,657 | 10 min |
 | `jina-v2-base-code-161m` | embedder | measured; available (`Q8_0` by `ggml-org`) | 7,901 | 42 min |
+| `qwen3-reranker-0.6b-q8` | reranker | measured; unavailable until its conversion is published (`rueca models import`) | — | — |
 
-That is the catalogue **as shipped by PR B** (§18.12). What stays out:
+That is the catalogue **as shipped by PR B** (§18.12), plus the reranker
+PR C added (§18.13). What stays out:
 
 | Preset | Role | State |
 |---|---|---|
@@ -1731,7 +1759,7 @@ That is the catalogue **as shipped by PR B** (§18.12). What stays out:
 | `gte-modernbert-149m` | embedder | on a branch (5,501 tokens/s there); not ported: the decision of 2026-12-27 names three encoders |
 | `bge-small-33m`, `arctic-xs-22m` | embedder | on `feat/semantic-static` (21,728 / 41,128 tokens/s there); not ported for now |
 | `jina-code-0.5b`, `jina-code-1.5b` | embedder | **CC-BY-NC-4.0 (non-commercial)**: never a preset, see below |
-| `qwen3-reranker-0.6b-q8`, `qwen3-reranker-4b-q4`, `mxbai-rerank-large-v2` | reranker | PR C |
+| `qwen3-reranker-4b-q4`, `mxbai-rerank-large-v2` | reranker | not ported (§18.13): no conversion exists; the 4B loads as a custom reranker once converted, mxbai's prompt is another format |
 
 - The small encoders were rejected **as the default** (§0). **Decided
   2026-12-27:** `coderank-137m`, `granite-small-47m` and `minilm-l6-22m`
@@ -1912,6 +1940,12 @@ Two kinds, and only the first keeps queries on the local CPU.
 - Code leaves the process, so §3.5 applies: inside an organization or a
   service deployment it needs `[retrieval] allow_remote = true`. URLs pass
   RFC 0008 §9.2's allowlist.
+- *As built (§18.13):* the key is needed everywhere, in the store's
+  `rueca.toml` or the organization file, and no environment variable sets
+  it. The probe is eight fixed texts, one of them longer than any token
+  budget; the threshold is a constant. Only the prefix of a document that
+  the local tokenizer keeps is sent. The allowlist is service mode's and
+  comes with PR D, when service mode embeds.
 
 **Provider presets** (`remote:voyage/…`, `remote:openai/…`,
 `remote:gemini/…`, Cohere and Voyage rerank; on a branch). There are no
@@ -1922,6 +1956,10 @@ documented exception to "queries on the local machine".
 **Reranker endpoint**: `RUECA_RERANK_ENDPOINT`, `_MODEL`, `_KEY`, the
 Cohere-shaped rerank request the branch implements. Which self-hosted
 servers accept it is *(unverified)*; PR C checks TEI and llama-server.
+*As built (§18.13):* `POST <url>/v1/rerank` with `model`, `query`,
+`documents` and `top_n`. llama-server accepts it (checked, llama.cpp
+b13893). TEI was not run: its documented `/rerank` takes `texts`, so it
+stays *(unverified)*, and so does vLLM.
 
 ### 18.7 What this supersedes
 
@@ -1962,7 +2000,7 @@ Per preset, the bench reports; it gates only what the project controls.
 |---|---|---|
 | A. Budget, progress, coverage — **implemented** (§18.11) | `usable` with the container quota; `RUECA_EMBED_THREADS`, `_RESERVE_CORES`, `_QUERY_THREADS`, `_QUERY_BACKEND`, `_NICE`, and `RUECA_EMBED_BACKEND` = `auto` / `cpu`; the reserve for the rest of indexing in `--role all`; the CPU query embedder; the progress record, the terminal line, `rueca status`; `retrieval.coverage` and `eta_s`; publication rule 2 of §18.4; signal handling | The budget table as unit tests over injected core counts; a run killed mid-way resumes and embeds only what was missing (test, counting embed calls); §18.8's latency-under-load floor; after a one-file change queries stay hybrid (test); ETA error reported |
 | B. Registry — **implemented** (§18.12) | Encoder presets ported from the branches as `measured` (pooling and prefix per preset); the Jina candidates measured; roles and tiers in `rueca models list`; `RUECA_EMBED_MODEL`, `RUECA_MODELS_FILE`; `rueca models import`; switching (§18.5) and `rueca vectors gc`; the named GPU backends of `RUECA_EMBED_BACKEND`; §18.8's partial-coverage rows | A preset change keeps answers hybrid under the old `model` until the flip (test); no segment holds two model keys (test); an interrupted switch resumes; every validation error has a test; per-preset bench rows published; the partial-coverage rows reported |
-| C. Rerankers and endpoints | The reranker stage ported from the branch, off by default; `RUECA_RERANK*`; accelerator and reranker endpoints with the probe; `allow_remote`; the `vulkan` feature verified on a GPU (the Cargo feature itself came with PR B, §18.12; still no CI job) | With the reranker off, answers are byte-equal to before; reranker p95 on a CPU reported; the probe refuses a server with other weights (test against a mock); an endpoint without `allow_remote` is refused (test) |
+| C. Rerankers and endpoints — **implemented** (§18.13) | The reranker stage ported from the branch, off by default; `RUECA_RERANK*`; accelerator and reranker endpoints with the probe; `allow_remote`; the `vulkan` feature verified on a GPU (the Cargo feature itself came with PR B, §18.12; still no CI job) | With the reranker off, answers are byte-equal to before; reranker p95 on a CPU reported; the probe refuses a server with other weights (test against a mock); an endpoint without `allow_remote` is refused (test) |
 | D. Service mode | RFC 0008 §7.11 as amended: CPU `embed` jobs in their own slot, stall timeout, chunk objects, progress in the job, `/status` and metrics, query-only replicas, the organization flip | A CPU-only `all` deployment embeds the organization suite while lexical p95 ≤ 100 ms and push → queryable p95 ≤ 5 min hold; an indexer killed mid-job loses at most one checkpoint and another resumes (test); `/status` shows the ETA |
 
 A before B: the registry is of little use if a slower model starves the
@@ -2233,3 +2271,149 @@ reranker endpoints with the probe, `allow_remote`, the provider presets,
 Vulkan checked on a GPU. **Left for PR D**: embedding in service mode,
 the updater's organization flip, the indexer that refuses a model other
 than the generation's, `/status` and metrics.
+
+### 18.13 PR C as built (2027-01-01)
+
+PR C of §18.9 is implemented. Where the code forced a change to §18, the
+text above was amended in the same pull request; this section lists those
+changes and the measurements PR C owed. `docs/decisions.md` (2027-01-01)
+has the full tables.
+
+**What exists.**
+
+| Piece | Where |
+|---|---|
+| `Reranker`, its options and settings (`RUECA_RERANK`, `_PRESET`, `_K`) | `crates/rueca-embed/src/rerank.rs` |
+| Qwen3-Reranker on llama.cpp | `crates/rueca-embed/src/backend/rerank.rs` |
+| The reranker preset | `crates/rueca-embed/src/presets.rs` |
+| The stage in `search_symbols`, `retrieval.reranker` | `crates/rueca-query/src/rerank.rs`, `rank_with_mode` in `hybrid.rs` |
+| The canonical text at query time | `crates/rueca-segment/src/canonical.rs`, `Segment::canonical_texts` |
+| Accelerator endpoint, the probe, reranker endpoint | `crates/rueca-embed/src/endpoint.rs` |
+| What a token budget keeps of a text | `Embedder::kept_text`, `crates/rueca-embed/src/lib.rs` |
+| Provider presets | `crates/rueca-embed/src/provider.rs` |
+| `allow_remote` and the refusal | `remote_gate`, `crates/rueca-embed/src/config.rs`; `EmbedConfig::remote_gate`, `crates/rueca-index/src/vectors/mod.rs`; `OrgConfig::allow_remote`, `crates/rueca-index/src/org.rs` |
+| `retrieval.remote` | `crates/rueca-query/src/hybrid.rs`, `rerank.rs` |
+| The bench's reranked arms, the latency measurement | `bench/src/rueca_bench/arms/rueca.py`, `bench/scripts/rerank_latency.py` |
+
+**Changes to the design, and why.**
+
+1. **No `rerank` argument on the tool** (§7.5, §8.1). The stage costs
+   seconds of CPU per call. An argument would let any caller spend them;
+   §0.1 makes quality the deployer's choice. The tool's schema, and so
+   the MCP transcripts, are the ones phase 1 shipped.
+2. **`allow_remote` is needed everywhere, and only a file sets it**
+   (§3.5, §18.6). §3.5 let a repository outside an organization opt in
+   by naming a preset, and §18.6 asked for the key "inside an
+   organization or a service deployment". As built, an endpoint or a
+   provider preset is refused unless `[retrieval] allow_remote = true` is
+   in the store's `rueca.toml` (or, for `rueca index --org`, in the
+   organization file, which then decides). One rule is easier to reason
+   about than two, a process that answers queries has no organization
+   file to read, and with no environment variable for it a stray URL or
+   API key never sends code out.
+3. **The organization's flag is not in its generation.** The branch
+   recorded `allow_remote` in the organization index, so a query process
+   could refuse per organization. As built the query side reads the
+   store's key: one deployer owns a store. Per-caller policy stays with
+   §3.5's "revisit if".
+4. **The probe** (§18.6): eight fixed texts, one of them longer than any
+   token budget so that the cut is compared too; the 0.99 threshold is a
+   constant, not a setting. A server that answers another width is
+   refused before any cosine is computed.
+5. **`Embedder::kept_text`** (§18.6). A server embeds the whole text it
+   is sent, and the local runtime cuts at the token budget. The endpoint
+   is sent only the prefix the local tokenizer keeps, which llama.cpp
+   answers exactly for BPE vocabularies.
+6. **The reranker runs on the query budget** (§18.3): it is on the query
+   path, so it takes `RUECA_EMBED_QUERY_THREADS` and
+   `RUECA_EMBED_QUERY_BACKEND`, the CPU with `min(4, usable)` threads by
+   default. No variable of its own.
+7. **`RUECA_RERANK=<preset>`** turns the stage on with that preset, as
+   `RUECA_EMBED=<preset>` does. `RUECA_RERANK_ENDPOINT` next to a preset
+   variable is an error.
+8. **`retrieval.reranker` = `{"model", "k"}`, and `retrieval.remote`**
+   (§8.2). The boolean `rerank` of §8.2 became the model that ranked.
+   The stage's duration is logged, not answered: an answer stays a
+   function of the snapshot and the models (§9). `remote` is how the
+   exception of §18.10, question 2, is visible in every answer it
+   applies to.
+9. **One reranker preset, `unavailable`.** `qwen3-reranker-0.6b-q8` is
+   pinned to its conversion, which is reproducible and not published:
+   `rueca models import` registers it, as the encoder presets were in
+   PR B. `qwen3-reranker-4b-q4` and `mxbai-rerank-large-v2`, which §7.5
+   wanted measured first, are not ported: no conversion exists, and the
+   4B's source weights did not fit the disk of the machine this was
+   built on. The 4B loads as a custom reranker once converted; mxbai has
+   another prompt format and would need an endpoint.
+10. **Providers as built**: `voyage`, `openai`, `gemini`, `cohere`
+    (rerank). Bedrock is refused by name (SigV4). No request was ever
+    sent to a real provider: the clients are tested against local fakes,
+    and their quality is not measured.
+11. **The URL allowlist of RFC 0008 §9.2** is service mode's. Local mode
+    has none; it comes with PR D, when service mode embeds.
+12. **Vulkan stays unverified on a GPU** (§18.2, §18.10 question 7).
+    The machine this was built on has Apple Metal only and no Vulkan
+    SDK, so the `vulkan` feature was not even compiled here.
+
+**Measurements.** Apple M4 Pro (10 performance and 4 efficiency cores),
+48 GB, macOS 26.4.1, release build.
+
+- **Reranker quality**, S1 calibration split (193 instances, 167 with
+  function gold), `qwen3-reranker-0.6b-q8` over the default embedder,
+  File Acc@5 / Function Acc@10, paired against the same ranking without
+  the stage (95% interval):
+
+  | Ranking | issue text (`raw`) | against the same ranking without it | keywords (`kw`) | against the same ranking without it |
+  |---|---:|---|---:|---|
+  | Rueca lexical | 77.7 / 64.1 | — | 75.1 / 52.7 | — |
+  | lexical, reranked (K 50) | 79.8 / 66.5 | File +2.1 (−1.0 … +5.2), Function +2.4 (+0.6 … +4.8) | 76.7 / 55.1 | File +1.6 (−2.6 … +5.7), Function +2.4 (−3.0 … +7.8) |
+  | hybrid `qwen3-0.6b-q8` | 82.9 / 70.1 | — | 75.6 / 55.1 | — |
+  | hybrid, reranked (K 50) | 83.4 / 70.1 | File +0.5 (−2.1 … +3.1), Function +0.0 (−3.0 … +3.0) | 74.1 / 56.9 | File −1.6 (−4.7 … +2.1), Function +1.8 (−1.8 … +5.4) |
+  | hybrid, reranked (K 20) | 83.4 / 70.7 | File +0.5 (−1.0 … +2.6), Function +0.6 (−1.2 … +3.0) | 75.1 / 56.9 | File −0.5 (−3.1 … +2.1), Function +1.8 (−0.6 … +4.8) |
+
+- **The gate of §7.5 does not hold** for this model: it asks for
+  Function Acc@10 +3 points with File Acc@5 down by at most one instance
+  (0.52 points), and the best row over hybrid is +1.8 with −0.5. The
+  project does not recommend turning the stage on with it. The 4B and
+  mxbai, which §7.5 expected to do better, are not measured.
+- **Reranker latency** (§18.9, row C: reported, not gated), `search_symbols`
+  on a warm `rueca mcp`, a repository of 1,277 symbols, one call at a time:
+
+  | Reranker runs on | K | hybrid, stage off p50 / p95 | hybrid, reranked p50 / p95 / max | lexical, reranked p50 / p95 |
+  |---|---:|---:|---:|---:|
+  | CPU, 4 threads (the default) | 50 | 65 / 80 ms | 9.4 / 12.6 / 13.9 s | 12.3 / 15.2 s |
+  | CPU, 9 threads | 50 | 41 / 43 ms | 4.5 / 5.7 / 5.8 s | 5.6 / 7.2 s |
+  | CPU, 4 threads | 20 | 59 / 64 ms | 3.5 / 4.7 / 5.3 s | 4.6 / 6.0 s |
+  | Metal | 50 | 44 / 46 ms | 1.5 / 1.9 / 2.0 s | 1.9 / 2.3 s |
+
+- **The probe** with real weights: a server holding the preset's file
+  passes; one holding another model of the same width
+  (`granite-small-47m` for `minilm-l6-22m`, 384 dimensions) is refused
+  at a mean cosine of 0.007. llama-server (llama.cpp b13893, the
+  `qwen3-0.6b-q8` file) passes at 1.0000 and embeds 1,277 symbols in
+  36 s; 12 semantic questions then rank the same symbols in the same
+  order as with local vectors.
+- **The default is unchanged**: 202 `rueca query` calls against the same
+  stores return the same bytes from this branch and from `main`
+  (60 hybrid, 56 lexical, 20 semantic, and renderings, pages, filters,
+  errors and other tools), and `tools/list` is the same bytes.
+
+**Acceptance of §18.9, row C.**
+
+| Criterion | Evidence |
+|---|---|
+| With the reranker off, answers are byte-equal to before | `off_by_default_and_byte_equal` (`rueca-query`), `the_reranker_is_off_by_default_and_changes_nothing` (`rueca`); the 202 calls above; the MCP golden transcripts pass unchanged |
+| Reranker p95 on a CPU reported | 12.6 s at K 50 on the default 4 threads, the table above and `docs/bench/rerank-calibration.json` |
+| The probe refuses a server with other weights | `a_server_with_other_weights_is_refused_before_anything_is_embedded`, `the_probe_threshold_separates_the_same_model_from_a_similar_one`, `another_width_or_a_broken_server_is_refused` (`rueca-embed`, a local fake); `the_probe_tells_the_presets_weights_from_another_models` (`rueca`, real weights, behind `RUECA_EMBED_TESTS=1`) |
+| An endpoint without `allow_remote` is refused | `an_endpoint_without_allow_remote_is_refused` (`rueca-index`), `the_organization_file_decides_allow_remote` (`rueca-index`), `a_reranker_endpoint_without_allow_remote_is_refused` (`rueca-query`), `an_endpoint_or_a_provider_without_allow_remote_is_refused` (`rueca`) |
+| The reranker stage, off by default, in every mode | `reorders_the_first_k_in_every_mode`, `k_bounds_what_is_reranked`, `a_reranker_that_cannot_load_keeps_the_first_stage_order` (`rueca-query`); `matches_the_transformers_reference` (`rueca-embed`, real weights) |
+| Provider presets, opt-in, the query exception visible | `a_provider_preset_embeds_and_answers_through_the_provider` (`rueca`), `crates/rueca-embed/tests/provider.rs` |
+| The `vulkan` feature verified on a GPU | **not done**: no Vulkan SDK and no GPU other than Apple Metal on this machine (change 12) |
+
+**Left for PR D**: embedding in service mode (its own job slot, chunk
+objects, the stall timeout), the updater's organization flip, the indexer
+that refuses a model other than the generation's, `/status` and metrics,
+`[retrieval] allow_remote` of `rueca-service.toml` and the URL allowlist
+applied to endpoints, and a deadline the reranker stage honours while it
+runs. **Still open**: publishing the reranker's conversion, a reranker
+strong enough to pass §7.5's gate, Vulkan on a GPU.
