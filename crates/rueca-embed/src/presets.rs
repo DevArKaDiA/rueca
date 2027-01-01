@@ -69,9 +69,8 @@ impl PresetStatus {
 pub enum Role {
     /// Turns texts into vectors.
     Embedder,
-    /// Scores (query, document) pairs. No reranker runs yet: an entry of
-    /// this role can be declared, and choosing it as the embedder is an
-    /// error.
+    /// Scores (query, document) pairs ([`crate::Reranker`], RFC 0007
+    /// §7.5). Choosing one as the embedder is an error.
     Reranker,
 }
 
@@ -416,6 +415,49 @@ macro_rules! conversion_url {
 const CONVERSION_NOTE: &str = "Rueca conversion (convert_hf_to_gguf.py at llama.cpp d81235049384), \
      published in DevArKaDiA/rueca-models";
 
+/// The instruction of the reranker prompt for code (Qwen3-Reranker's
+/// `<Instruct>:` line). Pinned apart from the embedder's: the phase 0
+/// instruction sweep measured embedders only, so the reranker keeps the
+/// question-shaped text (RFC 0007 §7.5).
+pub const RERANK_INSTRUCTION: &str = QUESTION_INSTRUCTION;
+
+/// The reranker used when `RUECA_RERANK_PRESET` names none: the first
+/// one of the catalogue (RFC 0007 §18.5). Rerankers are off by default.
+pub const DEFAULT_RERANK_PRESET: &str = "qwen3-reranker-0.6b-q8";
+
+/// A Qwen3-Reranker preset (RFC 0007 §7.5): a causal LM converted with
+/// llama.cpp's `convert_hf_to_gguf.py`, which turns the `yes` / `no` rows
+/// of the LM head into a two-way classifier (`cls.output`, rank pooling).
+const fn qwen_reranker(
+    name: &'static str,
+    (model, revision): (&'static str, &'static str),
+    quantization: &'static str,
+    (status, tier): (PresetStatus, Tier),
+    dims: usize,
+    weights: WeightsFile,
+    note: &'static str,
+) -> Preset {
+    Preset {
+        name,
+        model,
+        revision,
+        license: "Apache-2.0",
+        role: Role::Reranker,
+        tier,
+        cpu_tokens_per_s: None,
+        status,
+        quantization,
+        dims,
+        min_dims: dims,
+        context: 32_768,
+        pooling: Pooling::Last,
+        query: QueryStyle::Instruct { instruction: RERANK_INSTRUCTION },
+        document_prefix: "",
+        weights,
+        note,
+    }
+}
+
 /// The default preset: the owner's decision (RFC 0007 §3.3, `docs/decisions.md`).
 pub const DEFAULT_PRESET: &str = "qwen3-0.6b-q8";
 
@@ -578,6 +620,23 @@ pub static PRESETS: &[Preset] = &[
         },
         "Q8_0 published by ggml-org (the llama.cpp organization)",
     ),
+    qwen_reranker(
+        "qwen3-reranker-0.6b-q8",
+        ("Qwen/Qwen3-Reranker-0.6B", "e61197ed45024b0ed8a2d74b80b4d909f1255473"),
+        "Q8_0",
+        (PresetStatus::Unavailable, Tier::Measured),
+        1024,
+        WeightsFile {
+            file_name: "Qwen3-Reranker-0.6B-Q8_0.gguf",
+            url: conversion_url!("qwen3-reranker-0.6b-q8_0-v1", "Qwen3-Reranker-0.6B-Q8_0.gguf"),
+            sha256: "def2f55d8729597c9456a441f9cc7781bbbbc1ac5ce8592a404a7575e30dd81e",
+            bytes: 639_153_376,
+            local: None,
+        },
+        "reranker, off by default (RUECA_RERANK); Rueca conversion (convert_hf_to_gguf.py --outtype q8_0 at \
+         llama.cpp d81235049384) that is not published yet: convert it (docs/how-it-works.md §10, Rerankers) \
+         and register the file with `rueca models import qwen3-reranker-0.6b-q8 <file>`",
+    ),
 ];
 
 /// Finds a preset by name: a built-in one, or a custom model of the
@@ -623,10 +682,11 @@ mod tests {
             assert!(w.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{}", p.name);
             assert!(w.bytes > 0, "{}", p.name);
             assert!(w.url.starts_with("https://") && w.url.ends_with(w.file_name), "{}", p.name);
-            if p.model.starts_with("Qwen/") {
+            if w.url.starts_with("https://huggingface.co/Qwen/") {
                 assert!(w.url.contains(p.revision), "{}: the URL pins the revision", p.name);
             }
-            assert!(w.local.is_none() && p.role == Role::Embedder, "{}", p.name);
+            assert!(w.local.is_none(), "{}", p.name);
+            assert_eq!(p.role == Role::Reranker, p.name.contains("rerank"), "{}", p.name);
             assert_eq!(p.tier == Tier::Default, p.name == DEFAULT_PRESET, "{}", p.name);
             assert!(files.insert(w.sha256), "duplicate file in {}", p.name);
             assert_eq!(p.status == PresetStatus::Available, p.pullable().is_ok(), "{}", p.name);
@@ -677,8 +737,16 @@ mod tests {
             );
             assert_eq!((w.sha256, w.bytes), (sha256, bytes), "{name}");
         }
-        let conversions = PRESETS.iter().filter(|p| p.weights.url.contains("/DevArKaDiA/rueca-models/")).count();
-        assert_eq!(conversions, published.len(), "every conversion is listed here");
+        let conversions = PRESETS
+            .iter()
+            .filter(|p| p.status == PresetStatus::Available && p.weights.url.contains("/DevArKaDiA/rueca-models/"))
+            .count();
+        assert_eq!(conversions, published.len(), "every published conversion is listed here");
+        // The reranker's conversion is pinned and not published: its file
+        // loads once imported, and `pull` says why it cannot download it.
+        let r = builtin(DEFAULT_RERANK_PRESET).unwrap();
+        assert_eq!((r.role, r.status), (Role::Reranker, PresetStatus::Unavailable));
+        assert!(r.pullable().unwrap_err().to_string().contains("rueca models import"));
     }
 
     /// A preset whose download is not published refuses `pull` and says why.

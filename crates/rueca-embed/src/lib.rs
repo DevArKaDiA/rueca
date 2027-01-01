@@ -32,6 +32,9 @@
 //!   512 by default); queries at their own budget, 512 capped by the
 //!   preset's context, whatever the documents' budget.
 //! - [`RetrievalConfig`] reads `[retrieval]` of `<store>/rueca.toml`.
+//! - [`Reranker`] scores documents against a query, the optional second
+//!   stage of RFC 0007 §7.5 ([`rerank`]); `backend::rerank` runs
+//!   Qwen3-Reranker on llama.cpp.
 //!
 //! # Determinism (RFC 0007 §9)
 //!
@@ -57,14 +60,16 @@ pub mod hashing;
 pub mod key;
 pub mod presets;
 pub mod registry;
+pub mod rerank;
 pub mod vector;
 
 pub use cache::{CacheState, MODEL_DIR_ENV, ModelCache};
 pub use config::{EmbedArg, EmbedEnv, RetrievalConfig};
 pub use error::{Error, Result};
 pub use key::{Backend, EmbedKey, ModelKey, ModelMeta, TEXT_BUILDER_VERSION, VectorEncoding, VectorKey};
-pub use presets::{DEFAULT_PRESET, PRESETS, Preset, PresetStatus, Role, Tier, preset};
+pub use presets::{DEFAULT_PRESET, DEFAULT_RERANK_PRESET, PRESETS, Preset, PresetStatus, Role, Tier, preset};
 pub use registry::{Catalogue, catalogue};
+pub use rerank::{RerankOptions, Reranker};
 
 use presets::QueryStyle;
 

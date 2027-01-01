@@ -1,6 +1,6 @@
 [package]
 name = "rueca-embed"
-description = "Embedding runtime for Rueca: model presets, sha256-pinned weights cache, the Embedder trait and a llama.cpp backend"
+description = "Embedding runtime for Rueca: model presets, sha256-pinned weights cache, the Embedder and Reranker traits and a llama.cpp backend"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
