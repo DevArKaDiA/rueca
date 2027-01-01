@@ -138,6 +138,8 @@ pub(crate) struct Start<'a> {
     pub model_key: &'a str,
     pub total: u64,
     pub cached: u64,
+    /// The model the first publication keeps serving (a model switch).
+    pub serving: Option<rueca_segment::progress::Serving>,
 }
 
 /// Keeps the progress record of one pass.
@@ -178,6 +180,8 @@ impl Tracker {
             updated_at: now,
             pid: std::process::id(),
             error: None,
+            embed_key: start.meta.embed_key.to_string(),
+            serving: start.serving,
         };
         let mut t = Tracker {
             store: store.to_path_buf(),
@@ -216,6 +220,14 @@ impl Tracker {
         self.write();
     }
 
+    /// The snapshot was republished with this model's vectors before the
+    /// end: nothing else is served any more.
+    pub(crate) fn flipped(&mut self) {
+        self.record.serving = None;
+        self.record.updated_at = unix_now();
+        self.write();
+    }
+
     pub(crate) fn embedded(&self) -> u64 {
         self.record.units.embedded
     }
@@ -240,10 +252,13 @@ impl Tracker {
 /// The snapshot of `root` is fully covered: its progress record, if it has
 /// one, becomes `done` (a run that embedded nothing and has no record
 /// writes none).
-pub(crate) fn mark_done(store: &Path, root: &str, total: u64, embedded: u64) {
+pub(crate) fn mark_done(store: &Path, root: &str, total: u64, embedded: u64, held: bool) {
     let Some(mut p) = read_progress(store, root) else { return };
-    if p.state == EmbedState::Done && embedded == 0 {
+    if p.state == EmbedState::Done && embedded == 0 && (held || p.serving.is_none()) {
         return;
+    }
+    if !held {
+        p.serving = None;
     }
     p.state = EmbedState::Done;
     p.error = None;

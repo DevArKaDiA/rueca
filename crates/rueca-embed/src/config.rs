@@ -13,14 +13,16 @@
 //! query_threads = 4          # threads of the query-time embedder
 //! query_backend = "cpu"      # or "auto" (the build's GPU)
 //! nice = 10                  # niceness added to a bulk process; 0: none
-//! backend = "auto"           # bulk backend: "auto" or "cpu"
+//! backend = "auto"           # bulk backend: "auto", "cpu", "metal", "cuda", "vulkan"
+//! switch_coverage = 1.0      # share of a snapshot a new model covers before it is published
 //! ```
 //!
 //! Every key is optional. Command-line arguments and environment variables
 //! (`RUECA_EMBED`, `RUECA_EMBED_PRESET`, the thread budget's
 //! `RUECA_EMBED_THREADS`, `RUECA_EMBED_RESERVE_CORES`,
 //! `RUECA_EMBED_QUERY_THREADS`, `RUECA_EMBED_QUERY_BACKEND`,
-//! `RUECA_EMBED_NICE`, `RUECA_EMBED_BACKEND` ([`crate::budget`]), and the
+//! `RUECA_EMBED_NICE`, `RUECA_EMBED_BACKEND`,
+//! `RUECA_EMBED_SWITCH_COVERAGE` ([`crate::budget`]), and the
 //! experiment knobs `RUECA_FUSION_ALPHA`, `RUECA_FUSION_N`,
 //! `RUECA_FUSION_NORM`) take precedence over the file, and the file over
 //! the built-in defaults.
@@ -65,8 +67,12 @@ pub struct RetrievalConfig {
     pub query_backend: Option<String>,
     /// Niceness added to a bulk embedding process; 0 disables.
     pub nice: Option<i32>,
-    /// Backend of bulk embedding: `auto` (default) or `cpu`.
+    /// Backend of bulk embedding: `auto` (default), `cpu`, or a GPU
+    /// backend by name (`metal`, `cuda`, `vulkan`).
     pub backend: Option<String>,
+    /// Share of a snapshot's symbols a newly chosen model must cover
+    /// before its vectors are published, in `[0, 1]` (default 1.0).
+    pub switch_coverage: Option<f64>,
 }
 
 #[derive(Debug, Default, Deserialize)]

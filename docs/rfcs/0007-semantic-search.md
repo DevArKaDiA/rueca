@@ -6,17 +6,22 @@
   vector cache, `vectors.*` components, `search_symbols` `mode` and
   `retrieval`, the bench's hybrid arm). The owner's decisions of
   2026-11-24 (§0) set the defaults; phases 2–3 are follow-ups (§12).
-  Of the CPU-first amendment (§0.1, §18), **PR A of §18.9 is
-  implemented** (thread budget, priority, CPU query embedder, resumable
+  Of the CPU-first amendment (§0.1, §18), **PRs A and B of §18.9 are
+  implemented**. A: thread budget, priority, CPU query embedder, resumable
   progress with an ETA, `retrieval.coverage`, publication that keeps
-  existing vectors); PRs B–D are design only
+  existing vectors. B: the model registry (encoder presets, roles and
+  tiers, custom models by environment), switching models without a
+  lexical gap, `rueca vectors gc`, the named GPU backends, the
+  partial-coverage measurement. PRs C and D are design only
 - **Created:** 2026-11-16
-- **Updated:** 2026-12-27
+- **Updated:** 2026-12-31
 - **Amended:** 2026-12-26 — CPU first and GPU optional, a core reserve for
   the query path, resumable indexing with an ETA and visible coverage, a
   model registry chosen by environment (§0.1, §18); 2026-12-27 — the
   owner's answers to §18.10, and the Jina code embedders (§18.5); PR A
-  implemented, with its measurements and what it changed in §18 (§18.11)
+  implemented, with its measurements and what it changed in §18 (§18.11);
+  2026-12-31 — PR B implemented, with its measurements and what it
+  changed in §18 (§18.12)
 - **Depends on:** [RFC 0001](0001-architecture.md) (§8 storage, §11 query engine), [RFC 0004](0004-quality-and-benchmark.md) (metrics,
   calibration split), [RFC 0005](0005-agent-responses.md) (envelope), [RFC 0006](0006-org-graph.md) (org index, routing)
 - **Amends:** [RFC 0001](0001-architecture.md) §8.1 item 5, §11.3, §19 open question 3; [RFC 0002](0002-building-blocks.md) §2
@@ -877,7 +882,10 @@ binaries reject `mode`; the bench drops it for them.
 
 > [!NOTE]
 > *Amended 2026-12-26 (§18.4): `retrieval` gains `coverage` (omitted at 1)
-> and, locally, `eta_s`. Not implemented yet.*
+> and, locally, `eta_s` (implemented by PR A, §18.11). Amended 2026-12-31
+> (§18.5, §18.12): during a model switch it gains `switch` = `{"model",
+> "coverage", "eta_s"}`, the model being embedded; `model` and `coverage`
+> keep describing the vectors the answer used.*
 
 `search_symbols` responses gain one field (RFC 0005 §4):
 
@@ -1422,8 +1430,9 @@ All consulted on 2026-11-16, except the revision's, consulted on
 ## 18. CPU-first runtime and model registry (amendment, 2026-12-26)
 
 The owner's four decisions are in §0.1. This section is the design that
-implements them. **PR A of §18.9 is implemented**; §18.11 records what it
-measured and where it changed this text. PRs B, C and D are not built.
+implements them. **PRs A and B of §18.9 are implemented**; §18.11 and
+§18.12 record what they measured and where they changed this text. PRs C
+and D are not built.
 Code references are to `main` at `c4fa4ae`, before PR A. "On a branch" means implemented on `feat/semantic-search-next`
 or `feat/semantic-static`, not merged; those branches forked before phase 1
 was squashed into `main`, so their pieces are ported, not merged.
@@ -1454,9 +1463,10 @@ the implemented layout.
 - **Bulk indexing may use an accelerator**: `RUECA_EMBED_BACKEND` =
   `auto` (default: the GPU backend of the build if it initializes, else
   CPU), `cpu`, `metal`, `cuda`, `vulkan`. Asking for a backend the build
-  lacks is an error naming the Cargo feature. *(PR A implements `auto` and
-  `cpu`, which its CPU measurements on Apple silicon need; the named GPU
-  backends come with PR B.)*
+  lacks is an error naming the Cargo feature, and a named GPU backend
+  that does not initialize is an error when the model loads: only `auto`
+  falls back to the CPU. *(PR A implemented `auto` and `cpu`; PR B the
+  named ones, §18.12.)*
 - **Query-time embedding runs on the CPU by default**, in every build:
   one query is one short forward pass (§8.4). A GPU busy with a bulk job
   never delays an answer, and a replica needs no GPU.
@@ -1474,7 +1484,7 @@ the implemented layout.
 | CPU | `embeddings` (default) | all four release targets (`dist-workspace.toml:13`), the container image | x86_64 at `x86-64-v3` (§4.3) |
 | Metal | automatic on Apple silicon (`llama-cpp-2`) | the `aarch64-apple-darwin` binary | bulk; queries only with `RUECA_EMBED_QUERY_BACKEND=auto` |
 | CUDA | `cuda` feature | source builds; the CUDA image of RFC 0008 §4.3 (not built today) | as Metal |
-| Vulkan | new `vulkan` feature → `llama-cpp-2/vulkan` | source builds only | see below |
+| Vulkan | `vulkan` feature → `llama-cpp-2/vulkan` | source builds only | see below |
 | Endpoint | none (HTTP) | every build | §18.6; bulk only |
 
 **Vulkan, evaluated.** `llama-cpp-2` 0.1.161 has a `vulkan` feature that
@@ -1696,34 +1706,45 @@ catalogue, measures what it ships, gates only its own default (§11.2),
 and lets any entry or any compatible file be chosen by environment.
 
 **Catalogue.** Embedders and rerankers in one manifest, each with a role.
-CPU tokens/s are the branch measurements on an M4 Pro (`--bench`,
-~210-token inputs, CPU rows varying 10–30% between passes); the hours are
-20M tokens ÷ that rate *(estimate)*, §5.6's cold cost of 100k symbols.
+CPU tokens/s are PR B's measurements on an M4 Pro (`rueca embed --bench
+--cpu --threads 9`, ~210-token inputs; §18.12 has every thread count); the
+hours are 20M tokens ÷ that rate *(estimate)*, §5.6's cold cost of 100k
+symbols.
 
 | Preset | Role | State | CPU tokens/s | 20M tokens on that CPU *(estimate)* |
 |---|---|---|---:|---:|
-| `qwen3-0.6b-q8` | embedder | `main`, **default** | 1,385 | 4.0 h |
-| `qwen3-0.6b-f16` | embedder | `main` | — | — |
-| `qwen3-4b-q4` / `-q8`, `qwen3-8b-q4` / `-q8` | embedder | `main` | not measured | days *(estimate, §5.6)*; an accelerator is advised |
-| `qwen3-0.6b-q4` | embedder | on a branch, conversion not published | — | — |
-| `coderank-137m`, `coderank-137m-q8` | embedder | on a branch, conversion not published; enters as `measured` | 5,961 | 56 min |
-| `gte-modernbert-149m` | embedder | on a branch, conversion not published | 5,501 | 61 min |
-| `granite-small-47m` | embedder | on `feat/semantic-static`; enters as `measured` | 15,952 | 21 min |
-| `minilm-l6-22m` | embedder | on `feat/semantic-static`; enters as `measured` | 39,869 | 8 min |
-| `bge-small-33m`, `arctic-xs-22m` | embedder | on `feat/semantic-static`; not ported for now | 21,728 / 41,128 | 15 / 8 min |
-| `jina-v2-base-code-161m` | embedder | **candidate to measure**; Apache-2.0 | not measured | — |
-| `jina-code-0.5b`, `jina-code-1.5b` | embedder | **candidate to measure; CC-BY-NC-4.0 (non-commercial)**, see below | not measured | — |
-| `qwen3-reranker-0.6b-q8` | reranker | on a branch, conversion not published | — | — |
-| `qwen3-reranker-4b-q4`, `mxbai-rerank-large-v2` | reranker | planned on the branch | — | — |
+| `qwen3-0.6b-q8` | embedder | **default**; available | 1,450 | 3.8 h |
+| `qwen3-0.6b-f16` | embedder | unmeasured; available | — | — |
+| `qwen3-4b-q4` / `-q8`, `qwen3-8b-q4` / `-q8` | embedder | unmeasured; available | not measured | days *(estimate, §5.6)*; an accelerator is advised |
+| `coderank-137m` | embedder | measured; unavailable until its conversion is published | 5,838 | 57 min |
+| `coderank-137m-q8` | embedder | measured; unavailable until its conversion is published | 8,456 | 39 min |
+| `granite-small-47m` | embedder | measured; unavailable until its conversion is published | 15,964 | 21 min |
+| `minilm-l6-22m` | embedder | measured; unavailable until its conversion is published | 34,657 | 10 min |
+| `jina-v2-base-code-161m` | embedder | measured; available (`Q8_0` by `ggml-org`) | 7,901 | 42 min |
+
+That is the catalogue **as shipped by PR B** (§18.12). What stays out:
+
+| Preset | Role | State |
+|---|---|---|
+| `qwen3-0.6b-q4` | embedder | on a branch, conversion not published; not ported |
+| `gte-modernbert-149m` | embedder | on a branch (5,501 tokens/s there); not ported: the decision of 2026-12-27 names three encoders |
+| `bge-small-33m`, `arctic-xs-22m` | embedder | on `feat/semantic-static` (21,728 / 41,128 tokens/s there); not ported for now |
+| `jina-code-0.5b`, `jina-code-1.5b` | embedder | **CC-BY-NC-4.0 (non-commercial)**: never a preset, see below |
+| `qwen3-reranker-0.6b-q8`, `qwen3-reranker-4b-q4`, `mxbai-rerank-large-v2` | reranker | PR C |
 
 - The small encoders were rejected **as the default** (§0). **Decided
   2026-12-27:** `coderank-137m`, `granite-small-47m` and `minilm-l6-22m`
   enter as `measured` options, never the default. Hybrid with
   `granite-small-47m` scored 83.1 / 64.5 against the default's 83.1 / 70.1
   on the calibration split (§0).
-- `rueca models list` gains the role, a tier and the measured CPU rate.
+- `rueca models list` shows the role, a tier and the measured CPU rate.
   Tiers: `default` (gated by §11.2), `measured` (bench rows published),
-  `unmeasured` (a custom entry).
+  `unmeasured` (a custom entry, or a preset with no published rows: the
+  larger Qwen3 files).
+- The encoder files are Rueca conversions that are **not published
+  yet**: those presets are `unavailable`, and `rueca models import
+  <preset> <file>` registers a local conversion after checking its sha256
+  (`docs/how-it-works.md` §10 has the recipe).
 
 **The Jina code embedders** (researched 2026-12-27; scores are Jina's
 own, from the [paper](https://arxiv.org/html/2508.21290), Table 2, which
@@ -1745,17 +1766,19 @@ ran Qwen3-Embedding-0.6B on the same 25 tasks).
   the document `Candidate code snippet:\n`. The manifest's
   `document_prefix` is already in the embed key (§5.4).
 - **v2-base-code** is a JinaBERT encoder with mean pooling, 8,192 tokens
-  and no prefix. Its card gives no retrieval score, and its GGUF files are
-  community conversions; llama.cpp support for it is *(unverified)*.
+  and no prefix. Its card gives no retrieval score. **It runs under
+  llama.cpp** (verified by PR B, §18.12) from the `Q8_0` file that
+  `ggml-org`, the llama.cpp organization, publishes; that file is the
+  preset `jina-v2-base-code-161m`.
 - **The license decides.** CC-BY-NC-4.0 is "avoid entirely" in RFC 0002 §2,
   and §3.2 already excludes these two models. Naming a URL does not
   redistribute weights, but a compiled-in preset still steers users to a
   model they may not use commercially.
-- **So:** `jina-v2-base-code-161m` can be ported and measured like any
-  encoder. The two CC-BY-NC models are measured by the bench as custom
-  models (`RUECA_EMBED_MODEL`), which a deployer can already use at their
-  own responsibility. Whether they become flagged presets is open
-  question 9.
+- **So:** `jina-v2-base-code-161m` is a preset, measured like any
+  encoder. The two CC-BY-NC models are reachable only as custom models
+  (`RUECA_EMBED_MODEL` with `RUECA_EMBED_QUERY_PREFIX` and
+  `RUECA_EMBED_DOCUMENT_PREFIX`), on the deployer's own licence terms;
+  question 9 decided that they are never presets.
 
 **Selection by environment.** Arguments win over these, these over the
 files (§8.3).
@@ -1764,9 +1787,13 @@ files (§8.3).
 |---|---|---|
 | `RUECA_EMBED` | enables embedding (exists) | off |
 | `RUECA_EMBED_PRESET` | embedder preset (exists) | `qwen3-0.6b-q8` |
-| `RUECA_EMBED_MODEL` | path of a local GGUF embedder instead of a preset | unset |
-| `RUECA_EMBED_INSTRUCTION`, `RUECA_EMBED_QUERY_PREFIX`, `RUECA_EMBED_POOLING` | with `RUECA_EMBED_MODEL`: query format; pooling only when the GGUF does not declare it | none |
+| `RUECA_EMBED_MODEL` | a local GGUF embedder instead of a preset: its path, or an `https://` URL with `RUECA_EMBED_MODEL_SHA256` | unset |
+| `RUECA_EMBED_MODEL_SHA256` | the sha256 of that model: required for a URL, checked for a path | unset |
+| `RUECA_EMBED_INSTRUCTION`, `RUECA_EMBED_QUERY_PREFIX` | with `RUECA_EMBED_MODEL`: the query format, one of the two (`Instruct: {instruction}\nQuery:` or a fixed prefix) | no prefix |
+| `RUECA_EMBED_DOCUMENT_PREFIX` | with `RUECA_EMBED_MODEL`: what every document starts with (keyed, §5.4) | none |
+| `RUECA_EMBED_POOLING` | with `RUECA_EMBED_MODEL`: `last`, `cls` or `mean`, only when the GGUF does not declare it | from the GGUF |
 | `RUECA_MODELS_FILE` | a TOML file of extra catalogue entries | unset |
+| `RUECA_EMBED_SWITCH_COVERAGE` | share of a snapshot a newly chosen model covers before it is published (*Switching models*) | `1.0` |
 | `RUECA_RERANK` | enables the reranker stage (on a branch) | off, in every mode |
 | `RUECA_RERANK_PRESET`, `RUECA_RERANK_K` | reranker preset and depth (on a branch) | the catalogue's first available reranker, 50 |
 | `RUECA_EMBED_BACKEND` | §18.2 | `auto` |
@@ -1776,9 +1803,15 @@ files (§8.3).
 
 - `RUECA_EMBED_MODEL=/models/x.gguf` is the short form. Width, context and
   pooling come from the GGUF metadata; the file's sha256 is computed once
-  and recorded; the preset name shown is `custom:<file stem>`.
+  and recorded next to it (`x.gguf.rueca-sha256`, with the size and
+  modification time it was computed for); the preset name shown is
+  `custom:<file stem>`. The file is used where it is.
+- An `https://` URL works too, with `RUECA_EMBED_MODEL_SHA256`: `rueca
+  models pull` downloads it into the weights cache
+  (`<models>/custom-<name>/`), and its metadata is read from there.
 - `RUECA_MODELS_FILE` is the full form: entries with the manifest's own
-  fields, selected by name like any preset.
+  fields, selected by name like any preset. An entry has a `url` (with its
+  `sha256`) or a `path`.
 
   ```toml
   [[model]]
@@ -1805,29 +1838,38 @@ What this amendment adds is serving through the switch.
 2. While target coverage is below the switch threshold, each publication
    carries the serving model's cached vectors for the symbols that still
    exist. No work is spent on the serving model; new symbols rank by the
-   lexical-only rule.
+   lexical-only rule. A segment has one `vectors.meta`, so it never holds
+   two model keys.
 3. The target's vectors accumulate in their own cache directory, resumably
-   (§18.4). `retrieval.model` names the serving model; `coverage` and
-   `rueca status` show both: `qwen3-0.6b-q8 98.9% → coderank-137m 41%
-   (ETA 22 min)`.
+   (§18.4). `retrieval.model` names the serving model, `retrieval.coverage`
+   its coverage, and `retrieval.switch` the target with its coverage and
+   ETA (§8.2). `rueca status` shows both: `qwen3-0.6b-q8 98.9% →
+   coderank-137m 41.0% (ETA 22 min)`.
 4. At the threshold the snapshot is republished with the target's vectors
    and queries load the target's query model. The threshold is
    `RUECA_EMBED_SWITCH_COVERAGE`, default `1.0` (complete; decided
    2026-12-27, lowered only after §18.8's partial-coverage rows). It
    applies to a cold index too: below `1.0`, vectors are first published
    when coverage reaches it, and again when complete.
-5. **Queries need both weights during the switch.** A machine without the
-   serving model's weights answers lexically with a warning, as today.
-6. **Garbage collection.** A cache directory no registered segment names
-   is unreferenced. `rueca vectors gc` deletes it locally; service mode
-   uses RFC 0008 §5.8's sweep and grace. A directory under
-   `RUECA_VECTOR_DIR` is shared by stores Rueca cannot see, so it is
-   deleted only by name.
+5. **A query needs the weights of the model its snapshot serves**: the
+   serving model's until the flip, the target's after it. A machine
+   without them answers lexically with a warning, as today.
+6. **Garbage collection.** A cache directory is unreferenced when no
+   segment in the store has its vectors and no progress record names it
+   (the target of a switch has no segment yet). `rueca vectors gc` deletes
+   it once nothing was written to it for a grace period (24 h by default,
+   `--grace`); service mode uses RFC 0008 §5.8's sweep and grace. A
+   directory under `RUECA_VECTOR_DIR` is shared by stores Rueca cannot
+   see, so it is deleted only by name (`--key`).
 7. **Organizations** have one model key (§10). Members flip together:
-   `rueca index --org --embed` embeds every member into the cache, then
-   republishes them all; the service updater does the same once every
-   default-branch snapshot is complete. Decided 2026-12-27: there is no
-   mixed window.
+   `rueca index --org FILE --embed` embeds every member into the cache
+   with the flip held, then republishes them all and updates the
+   organization once, so one generation replaces every member's segment;
+   the service updater does the same once every default-branch snapshot
+   is complete (PR D). Decided 2026-12-27: there is no mixed window.
+   Indexing one member alone (`--org FILE PATH --embed`, or `rueca index
+   PATH --embed` of a member) embeds it and holds its flip while another
+   member serves another model.
 
 Rerankers store nothing, so changing one takes effect on the next query.
 
@@ -1917,8 +1959,8 @@ Per preset, the bench reports; it gates only what the project controls.
 | PR | Delivers | Acceptance |
 |---|---|---|
 | A. Budget, progress, coverage — **implemented** (§18.11) | `usable` with the container quota; `RUECA_EMBED_THREADS`, `_RESERVE_CORES`, `_QUERY_THREADS`, `_QUERY_BACKEND`, `_NICE`, and `RUECA_EMBED_BACKEND` = `auto` / `cpu`; the reserve for the rest of indexing in `--role all`; the CPU query embedder; the progress record, the terminal line, `rueca status`; `retrieval.coverage` and `eta_s`; publication rule 2 of §18.4; signal handling | The budget table as unit tests over injected core counts; a run killed mid-way resumes and embeds only what was missing (test, counting embed calls); §18.8's latency-under-load floor; after a one-file change queries stay hybrid (test); ETA error reported |
-| B. Registry | Encoder presets ported from the branches as `measured` (pooling and prefix per preset); the Jina candidates measured; roles and tiers in `rueca models list`; `RUECA_EMBED_MODEL`, `RUECA_MODELS_FILE`; `rueca models import`; switching (§18.5) and `rueca vectors gc`; the named GPU backends of `RUECA_EMBED_BACKEND`; §18.8's partial-coverage rows | A preset change keeps answers hybrid under the old `model` until the flip (test); no segment holds two model keys (test); an interrupted switch resumes; every validation error has a test; per-preset bench rows published; the partial-coverage rows reported |
-| C. Rerankers and endpoints | The reranker stage ported from the branch, off by default; `RUECA_RERANK*`; accelerator and reranker endpoints with the probe; `allow_remote`; the `vulkan` feature, source builds only, no CI job | With the reranker off, answers are byte-equal to before; reranker p95 on a CPU reported; the probe refuses a server with other weights (test against a mock); an endpoint without `allow_remote` is refused (test) |
+| B. Registry — **implemented** (§18.12) | Encoder presets ported from the branches as `measured` (pooling and prefix per preset); the Jina candidates measured; roles and tiers in `rueca models list`; `RUECA_EMBED_MODEL`, `RUECA_MODELS_FILE`; `rueca models import`; switching (§18.5) and `rueca vectors gc`; the named GPU backends of `RUECA_EMBED_BACKEND`; §18.8's partial-coverage rows | A preset change keeps answers hybrid under the old `model` until the flip (test); no segment holds two model keys (test); an interrupted switch resumes; every validation error has a test; per-preset bench rows published; the partial-coverage rows reported |
+| C. Rerankers and endpoints | The reranker stage ported from the branch, off by default; `RUECA_RERANK*`; accelerator and reranker endpoints with the probe; `allow_remote`; the `vulkan` feature verified on a GPU (the Cargo feature itself came with PR B, §18.12; still no CI job) | With the reranker off, answers are byte-equal to before; reranker p95 on a CPU reported; the probe refuses a server with other weights (test against a mock); an endpoint without `allow_remote` is refused (test) |
 | D. Service mode | RFC 0008 §7.11 as amended: CPU `embed` jobs in their own slot, stall timeout, chunk objects, progress in the job, `/status` and metrics, query-only replicas, the organization flip | A CPU-only `all` deployment embeds the organization suite while lexical p95 ≤ 100 ms and push → queryable p95 ≤ 5 min hold; an indexer killed mid-job loses at most one checkpoint and another resumes (test); `/status` shows the ETA |
 
 A before B: the registry is of little use if a slower model starves the
@@ -2033,3 +2075,154 @@ has the full tables.
   thread barrier collapses with more threads than cores there; a hybrid
   query took 5 to 13 s. Calls in that state are reported apart by the
   bench script and excluded from the rows above.
+
+### 18.12 PR B as built (2026-12-31)
+
+PR B of §18.9 is implemented. Where the code forced a change to §18, the
+text above was amended in the same pull request; this section lists those
+changes and the measurements PR B owed. `docs/decisions.md` (2026-12-31)
+has the full tables.
+
+**What exists.**
+
+| Piece | Where |
+|---|---|
+| Roles, tiers, the measured CPU rate, the encoder presets | `crates/rueca-embed/src/presets.rs` |
+| The catalogue of a process, custom models by environment, the models file | `crates/rueca-embed/src/registry.rs` |
+| GGUF metadata (width, context, pooling) without the runtime | `crates/rueca-embed/src/gguf.rs` |
+| Pooling per preset; a named GPU that must initialize | `crates/rueca-embed/src/backend/llama.rs` |
+| `RUECA_EMBED_BACKEND` names, `RUECA_EMBED_SWITCH_COVERAGE` | `crates/rueca-embed/src/budget.rs` |
+| `rueca models import`; local models used in place | `crates/rueca-embed/src/cache.rs`, `crates/rueca-cli/src/models.rs` |
+| The serving model's vectors in the first publication, the early publication at the threshold, the held flip | `crates/rueca-index/src/vectors/mod.rs`, `publish` in `crates/rueca-index/src/lib.rs` |
+| The organization's joint flip | `index_org_with_embedder`, `crates/rueca-index/src/org.rs` |
+| `rueca vectors gc` | `crates/rueca-index/src/vectors/gc.rs`, `crates/rueca-cli/src/vectors.rs` |
+| `retrieval.switch`; the mask of §18.8 | `crates/rueca-query/src/hybrid.rs` |
+| `rueca status` during a switch | `crates/rueca-cli/src/progress.rs` |
+| Masked runs and the per-preset report | `bench/src/rueca_bench/arms/rueca.py`, `bench/src/rueca_bench/presets.py` |
+
+**Changes to the design, and why.**
+
+1. **`retrieval.switch`** (§8.2, §18.5 rule 3). The text had `coverage`
+   "show both" models. One number cannot: `coverage` stays the share of
+   the answer's vectors, and the model on its way is a field of its own.
+2. **A query needs one model's weights** (§18.5 rule 5): the serving
+   model's until the flip, the target's after. "Both" was true of the
+   indexer's cache, not of a query process.
+3. **`RUECA_EMBED_DOCUMENT_PREFIX`** (§18.5). The Jina code embedders
+   take a document prefix and are custom-only (§18.10, question 9); the
+   short form had no way to say it.
+4. **`RUECA_EMBED_MODEL` accepts an `https://` URL** with
+   `RUECA_EMBED_MODEL_SHA256`; a models-file entry accepts a `path`. The
+   table had a path for one and a URL for the other.
+5. **Errors of one models-file entry are reported when it is chosen**
+   (§18.5, validation): a stale entry must not stop a process that uses
+   another model. Errors of the file itself, and of `RUECA_EMBED_MODEL`,
+   are raised at once.
+6. **`unmeasured` covers built-in presets too** (§18.5): the larger Qwen3
+   files have no published rows.
+7. **The `vulkan` Cargo feature moved from PR C to PR B** (§18.2,
+   §18.9): the error for a backend the build lacks names the feature. It
+   is still unverified on a GPU, which stays with PR C.
+8. **`rueca index --org FILE --embed` exists** (§18.5 rule 7), for the
+   members' default snapshots; `main` refused it. The switch threshold
+   does not apply to an organization, which flips when every member is
+   complete, and its ref snapshots stay lexical. The updater's flip in
+   service mode stays with PR D.
+9. **Garbage collection reads every segment file, and the progress
+   records** (§18.5 rule 6). "No registered segment names it" would have
+   deleted the target of a switch in progress, which no segment has yet,
+   and the vectors of a segment an organization generation still pins.
+10. **`gte-modernbert-149m` and `qwen3-0.6b-q4` are not ported.** The
+    decision of 2026-12-27 names three encoders; the others stay on the
+    branch.
+11. **The encoder presets are `unavailable`.** Their conversions are
+    reproducible and not published; `rueca models import` (in §18.9's
+    row B) is how they are used until they are.
+12. **Partial coverage is measured with a query-time mask**
+    (`RUECA_VECTOR_MASK`, §18.8), not by re-indexing: the mask hides
+    vectors by key, the order a cold embed fills them in.
+13. **A ref snapshot is re-indexed when its vectors are another model's
+    or incomplete.** It used to count as unchanged for having any, which
+    would have left it on the old model for ever.
+
+**Verified: `jina-v2-base-code-161m` runs under llama.cpp.** The `Q8_0`
+file `ggml-org` publishes loads as a JinaBERT encoder (mean pooling, 768
+dimensions). A text's vectors on Metal and on the CPU agree within 0.005
+of a cosine, and three questions rank their own function first by a
+margin of 0.6. Against the float32 reference it is *(unverified)*; its
+bench rows are below.
+
+**Measurements.** Apple M4 Pro (10 performance and 4 efficiency cores),
+48 GB, macOS 26.4.1, release build.
+
+- **CPU throughput**, `rueca embed --bench --cpu --threads N`, ~210-token
+  inputs, tokens/s:
+
+  | Preset | 1 thread | 2 | 4 | 8 | 9 (`usable − 1`) |
+  |---|---:|---:|---:|---:|---:|
+  | `qwen3-0.6b-q8` | 196 | 384 | 741 | 1,298 | 1,450 |
+  | `coderank-137m` | 830 | 1,556 | 3,043 | 5,333 | 5,838 |
+  | `coderank-137m-q8` | 1,166 | 2,264 | 4,285 | 7,579 | 8,456 |
+  | `jina-v2-base-code-161m` | 1,115 | 2,155 | 4,102 | 7,113 | 7,901 |
+  | `granite-small-47m` | 2,552 | 4,753 | 9,068 | 14,157 | 15,964 |
+  | `minilm-l6-22m` | 5,841 | 11,056 | 20,814 | 31,537 | 34,657 |
+
+- **Quality per preset**, S1 calibration split (193 instances, 167 with
+  function gold), hybrid at the default fusion, File Acc@5 / Function
+  Acc@10:
+
+  | Ranking | Tier | issue text (`raw`) | Function Acc@10 against BM25 (95% interval) | keywords (`kw`) | CPU tokens/s |
+  |---|---|---:|---|---:|---:|
+  | BM25 (`grep`) | baseline | 80.3 / 58.7 | — | 73.6 / 53.9 | — |
+  | Rueca lexical | baseline | 77.7 / 64.1 | — | 75.1 / 52.7 | — |
+  | hybrid `qwen3-0.6b-q8` | **default** | 82.9 / 70.1 | +11.4 (+4.2 … +18.6) | 75.6 / 55.1 | 1,450 |
+  | hybrid `coderank-137m` | measured | 80.8 / 65.9 | +7.2 (+0.6 … +13.8) | 75.6 / 50.9 | 5,838 |
+  | hybrid `coderank-137m-q8` | measured | 81.3 / 66.5 | +7.8 (+1.2 … +14.4) | 75.6 / 50.3 | 8,456 |
+  | hybrid `jina-v2-base-code-161m` | measured | 80.3 / 65.9 | +7.2 (+0.6 … +13.8) | 73.1 / 55.7 | 7,901 |
+  | hybrid `granite-small-47m` | measured | 82.9 / 65.3 | +6.6 (+0.6 … +12.6) | 76.2 / 57.5 | 15,964 |
+  | hybrid `minilm-l6-22m` | measured | 80.3 / 60.5 | +1.8 (−4.2 … +7.8) | 74.1 / 50.3 | 34,657 |
+
+  Against Rueca's lexical ranking only the default has a function-level
+  gain whose interval excludes zero (+6.0, +0.6 … +11.4); `minilm-l6-22m`
+  is below it on functions (−3.6, −9.6 … +2.4). No floor applies to a
+  preset that is not the default.
+- **Partial coverage** (§18.8), `qwen3-0.6b-q8`, vectors masked to a
+  share, paired against Rueca's lexical ranking:
+
+  | Coverage | issue text (`raw`) | keywords (`kw`) | File Acc@5, keywords, against lexical |
+  |---:|---:|---:|---|
+  | 0% (lexical) | 77.7 / 64.1 | 75.1 / 52.7 | — |
+  | 50% | 79.8 / 61.7 | 71.5 / 52.1 | −3.6 (−6.7 … −1.0) |
+  | 75% | 81.9 / 66.5 | 73.6 / 55.1 | −1.6 (−5.7 … +2.6) |
+  | 90% | 82.4 / 70.1 | 75.6 / 53.9 | +0.5 (−3.6 … +4.7) |
+  | 99% | 82.9 / 70.1 | 75.6 / 55.1 | +0.5 (−3.6 … +4.7) |
+  | 100% | 82.9 / 70.1 | 75.6 / 55.1 | +0.5 (−3.6 … +4.7) |
+
+  The lexical-only rule of §18.4 holds where PR A uses it (coverage near
+  1: at 99% the answer is the complete one, at 90% nothing measurable is
+  lost) and not as a way to publish a half-embedded model: at 50% a
+  keyword query finds its file less often than with no vectors at all. A
+  symbol without a vector keeps its whole normalized BM25 score while one
+  with a vector has it weighted by α. `RUECA_EMBED_SWITCH_COVERAGE` stays
+  at 1.0 (§18.10, question 3).
+- **The default is unchanged**: the lexical and hybrid arms of 30
+  calibration instances return the same files, functions and scores from
+  this branch and from `main` (60 queries each).
+
+**Acceptance of §18.9, row B.**
+
+| Criterion | Evidence |
+|---|---|
+| A preset change keeps answers hybrid under the old `model` until the flip | `a_model_switch_serves_the_old_vectors_until_the_flip` (`rueca-index`), `a_model_switch_answers_with_the_old_model_until_the_flip` (`rueca-query`) |
+| No segment holds two model keys | the same index test checks every registered segment after every batch: its vector keys are all in the cache directory its `vectors.meta` names and in no other |
+| An interrupted switch resumes | the same test: interrupted in its second batch, the next run embeds the 188 texts that were missing and flips |
+| Every validation error has a test | `registry::tests` and `budget::tests` (`rueca-embed`); `a_bad_model_spec_fails_with_a_clear_error_before_anything_is_published` (`rueca`), 16 cases |
+| A custom model works end to end | `a_custom_model_embeds_and_answers_end_to_end` (`rueca`, real weights, behind `RUECA_EMBED_TESTS=1`) |
+| Per-preset bench rows published; the partial-coverage rows reported | above, and `docs/decisions.md` |
+| Embeddings off: no change | the MCP golden transcripts and the code-mode transcript pass unchanged |
+
+**Left for PR C**: the reranker stage and its presets, accelerator and
+reranker endpoints with the probe, `allow_remote`, the provider presets,
+Vulkan checked on a GPU. **Left for PR D**: embedding in service mode,
+the updater's organization flip, the indexer that refuses a model other
+than the generation's, `/status` and metrics.

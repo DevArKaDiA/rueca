@@ -382,6 +382,7 @@ pub fn spawn_org_index(opts: &ServerOptions) -> Option<Arc<IndexGate>> {
             budget: rueca_extract::Budget::default(),
             threads: None,
             only: None,
+            embed: None,
         })?;
         tracing::info!(org = %report.org, generation = report.update.generation, repos = report.update.repos, ms = report.duration_ms, "organization indexed");
         Ok(())

@@ -64,6 +64,8 @@ fn record(root: &Path, state: EmbedState) -> EmbedProgress {
         updated_at: unix_now(),
         pid: std::process::id(),
         error: None,
+        embed_key: String::new(),
+        serving: None,
     }
 }
 

@@ -2332,13 +2332,19 @@ as before. Graph expansion, a centrality prior and the reranker (phase
 2), organization scope and service mode (phase 3) are follow-ups.
 
 **The CPU-first amendment** (RFC 0007 §18, 2026-12-26) is built in four
-parts. The first is in (*CPU-first runtime* below): a thread budget with a
-core reserve and a lower priority for bulk embedding, queries embedded on
-the CPU, a progress record with an ETA, `retrieval.coverage`, and a first
-publication that keeps the vectors that exist. Still **planned, not
-built**: the model registry (embedders and rerankers chosen by
-environment, switching without mixing vector spaces), rerankers and
-endpoints, and embedding in service mode.
+parts. Two are in.
+
+- *CPU-first runtime* (below): a thread budget with a core reserve and a
+  lower priority for bulk embedding, queries embedded on the CPU, a
+  progress record with an ETA, `retrieval.coverage`, and a first
+  publication that keeps the vectors that exist.
+- *Model registry* (below): encoder presets next to the Qwen3 family, a
+  role and a tier per entry, the deployer's own models by environment,
+  switching models without a lexical gap, `rueca vectors gc`, GPU
+  backends by name.
+
+Still **planned, not built**: rerankers and endpoints, and embedding in
+service mode.
 
 **Crate.** `rueca-embed` owns presets, weights and the runtime behind one
 trait, `Embedder` (`embed` of a batch of documents and queries into
@@ -2350,26 +2356,75 @@ The runtime is llama.cpp through `llama-cpp-2` (pinned exactly), behind the
 `embeddings` feature, on by default in `rueca-embed` and `rueca`: it builds
 llama.cpp from source (CMake, a C/C++ compiler, libclang for the bindings),
 uses Metal on Apple silicon, and `--no-default-features` builds a
-lexical-only binary. `cuda` is an opt-in feature for service builds.
+lexical-only binary. `cuda` is an opt-in feature for service builds, and
+`vulkan` one for source builds (*Model registry*).
 
-**Presets.** A manifest compiled into the binary (`rueca models list`), the
-Qwen3-Embedding family (Apache-2.0, official GGUF files):
+**Presets.** A manifest compiled into the binary (`rueca models list`).
+Every entry has a permissive license (RFC 0002 §2); the tier says what
+the project measured, not what a deployer may use:
 
-| Preset | File | Width (Matryoshka) | Size |
-|---|---|---:|---|
-| `qwen3-0.6b-q8` | Qwen3-Embedding-0.6B, official `Q8_0` | 1024 (32–1024) | 639 MB — **default** ([decisions](decisions.md)) |
-| `qwen3-0.6b-f16` | same, official `f16` | 1024 (32–1024) | 1,198 MB — reference for rank overlap |
-| `qwen3-4b-q4`, `qwen3-4b-q8` | Qwen3-Embedding-4B, official `Q4_K_M` / `Q8_0` | 2560 | 2,497 / 4,280 MB — slow on a CPU, a GPU is advised |
-| `qwen3-8b-q4`, `qwen3-8b-q8` | Qwen3-Embedding-8B, official `Q4_K_M` / `Q8_0` | 4096 | 4,677 / 8,047 MB — slow on a CPU, a GPU is advised |
+| Preset | File | Width | Pooling, query format | Size | Tier |
+|---|---|---:|---|---:|---|
+| `qwen3-0.6b-q8` | Qwen3-Embedding-0.6B, official `Q8_0` | 1024 (Matryoshka 32–1024) | last token, instruction | 639 MB | **default** ([decisions](decisions.md)) |
+| `qwen3-0.6b-f16` | same, official `f16` | 1024 (32–1024) | as above | 1,198 MB | unmeasured; reference for rank overlap |
+| `qwen3-4b-q4`, `qwen3-4b-q8` | Qwen3-Embedding-4B, official `Q4_K_M` / `Q8_0` | 2560 | as above | 2,497 / 4,280 MB | unmeasured; slow on a CPU |
+| `qwen3-8b-q4`, `qwen3-8b-q8` | Qwen3-Embedding-8B, official `Q4_K_M` / `Q8_0` | 4096 | as above | 4,677 / 8,047 MB | unmeasured; slow on a CPU |
+| `coderank-137m`, `coderank-137m-q8` | CodeRankEmbed (MIT; NomicBERT), `f16` / `Q8_0` converted by Rueca | 768 | `[CLS]`, prefix `Represent this query for searching relevant code: ` | 274 / 146 MB | measured |
+| `granite-small-47m` | granite-embedding-small-english-r2 (Apache-2.0; ModernBERT), `f16` converted by Rueca | 384 | `[CLS]`, no prefix | 97 MB | measured |
+| `minilm-l6-22m` | all-MiniLM-L6-v2 (Apache-2.0; BERT, 512 tokens), `f16` converted by Rueca | 384 | mean, no prefix | 46 MB | measured |
+| `jina-v2-base-code-161m` | jina-embeddings-v2-base-code (Apache-2.0; JinaBERT), `Q8_0` published by `ggml-org` | 768 | mean, no prefix | 173 MB | measured |
 
 Each preset pins the file's URL at an upstream revision, its sha256 and
 size, the quantization, the width with its Matryoshka range, the context
-(32,768 tokens), the pooling (last token) and the query format. Queries
-are `Instruct: {instruction}\nQuery:{query}` with the issue-shaped
-instruction ("Given a GitHub issue, retrieve the source code functions that
-must change to fix it", chosen by the phase 0 sweep; `--instruction`
-overrides it); documents get no prefix. Another model is one more entry in
-`src/presets.rs`.
+(32,768 tokens for Qwen3, 8,192 for the encoders but MiniLM's 512), the
+pooling and the query format.
+
+- Qwen3 queries are `Instruct: {instruction}\nQuery:{query}` with the
+  issue-shaped instruction ("Given a GitHub issue, retrieve the source code
+  functions that must change to fix it", chosen by the phase 0 sweep;
+  `--instruction` overrides it). Encoder queries get the preset's fixed
+  prefix. Documents get no prefix in any preset.
+- The encoders wrap every input in the tokenizer's `[CLS]` … `[SEP]`, and
+  the budget holds both. Their width is fixed (no Matryoshka range).
+- A model whose context is below the token budget of a document (512) is
+  refused: it cannot embed Rueca's texts.
+
+Another model is one more entry in `src/presets.rs`, or no code at all
+(*Model registry*).
+
+**Converting an encoder.** The CodeRankEmbed, granite and MiniLM files are
+conversions made with llama.cpp's own converter at the commit `llama-cpp-2`
+vendors (`d81235049384`), byte for byte reproducible. They are **not
+published yet**, so those presets are `unavailable`: `rueca models pull`
+says so, and `rueca models import` registers a local conversion after
+checking its sha256.
+
+```sh
+# nomic-ai/CodeRankEmbed at revision 3c4b60807d71f79b43f3c4363786d9493691f8b1
+mkdir -p CodeRankEmbed/1_Pooling && cd CodeRankEmbed
+for f in README.md config.json config_sentence_transformers.json modules.json sentence_bert_config.json \
+    special_tokens_map.json tokenizer.json tokenizer_config.json vocab.txt 1_Pooling/config.json model.safetensors; do
+  curl -sSfL -o $f https://huggingface.co/nomic-ai/CodeRankEmbed/resolve/3c4b60807d71f79b43f3c4363786d9493691f8b1/$f
+done
+cd ..
+uv run --no-project --with torch --with transformers --with numpy --with sentencepiece --with safetensors \
+  python llama.cpp/convert_hf_to_gguf.py CodeRankEmbed --outtype f16 --outfile CodeRankEmbed-F16.gguf
+# 274,181,632 bytes, sha256 8017b5bca09c111b5264cd686274b361aa54213a10cdf307eced3a3a0940444c
+# --outtype q8_0 --outfile CodeRankEmbed-Q8_0.gguf:
+# 146,033,152 bytes, sha256 829cc983d0c54aec5705ee6a3cdf12f6f87db145300d88ec2145bc235d94be9a
+rueca models import coderank-137m CodeRankEmbed-F16.gguf
+rueca models import coderank-137m-q8 CodeRankEmbed-Q8_0.gguf
+```
+
+The same steps, with the model's own file list, give
+`granite-embedding-small-english-r2-F16.gguf` (revision
+`2ab6fa8ea2d674564defd37171ae19079b864b33`, 97,119,808 bytes, sha256
+`1b258a4a…`) and `all-MiniLM-L6-v2-F16.gguf` (revision
+`1110a243fdf4706b3f48f1d95db1a4f5529b4d41`, 46,226,848 bytes, sha256
+`eead83d0…`); `rueca models list --json` has the full hashes. The
+conversions matched `sentence-transformers` at cosine ≥ 0.99999 on Metal
+and on the CPU when they were made ([decisions](decisions.md),
+2026-11-17 and 2026-11-18).
 
 **Weights cache.** Never in the binary:
 
@@ -2417,21 +2472,24 @@ stored), nor are the runtime, its version, the backend or the CPU level:
 those go to the audit record that `rueca embed --info` prints without
 loading the model (`model_sha256`, `quantization`, `dims`, `pooling`,
 `token_budget`, `query_token_budget`, `runtime`, `runtime_version`,
-`backend` = `metal` | `cpu` | `cuda`, `cpu_level` = `neon` or the x86-64
+`backend` = `metal` | `cpu` | `cuda` | `vulkan`, `cpu_level` = `neon` or the x86-64
 psABI level, batch and micro-batch sizes, threads).
 
 **Configuration.** `[retrieval] preset` in `<store>/rueca.toml` names the
 preset `rueca embed` and `rueca models pull` use when none is given
-(precedence: `--preset`, `RUECA_EMBED_PRESET`, the file, `qwen3-0.6b-q8`).
+(precedence: `--preset`, `RUECA_EMBED_MODEL`, `RUECA_EMBED_PRESET`, the
+file, `qwen3-0.6b-q8`).
 
 **Commands.**
 
 ```sh
 rueca index . --embed                 # index with symbol vectors (default preset)
-rueca models list                     # presets, status, what the cache holds
+rueca models list                     # the catalogue: role, tier, CPU tokens/s, status, what the cache holds
 rueca models pull qwen3-0.6b-q8       # download and verify
+rueca models import minilm-l6-22m all-MiniLM-L6-v2-F16.gguf   # register a local conversion
 rueca models path qwen3-0.6b-q8       # where the file lives
 rueca models rm qwen3-0.6b-f16
+rueca vectors gc --dry-run            # vector cache directories no snapshot uses
 rueca embed --info                    # the audit record of the default preset (no model load; load_ms: null)
 rueca embed --text "where is login handled?" --query
 rueca embed --input in.jsonl --output out.jsonl          # {"id","text","query"} → {"id","vector"}
@@ -2482,11 +2540,12 @@ vectors pass after resolution:
    Otherwise:
 
    - A first segment is published and registered. On a cold embed (the
-     snapshot it replaces had no vectors of this model) it is lexical, and
-     queries are lexical meanwhile. When the replaced snapshot had vectors
-     of the same model, it carries the cached vectors of the unchanged
-     symbols and lists the others in `vectors.missing`: queries stay
-     hybrid (*CPU-first runtime*);
+     snapshot it replaces had no vectors) it is lexical, and queries are
+     lexical meanwhile. When the replaced snapshot had vectors of the same
+     model, it carries the cached vectors of the unchanged symbols and
+     lists the others in `vectors.missing`: queries stay hybrid
+     (*CPU-first runtime*). When it had vectors of **another** model, it
+     carries those (*Model registry*, switching);
    - The misses are embedded in batches of 256 texts in key order (each
      batch appended to the cache as it finishes, so an interrupted run
      resumes);
@@ -2620,7 +2679,7 @@ threads:
 | `RUECA_EMBED_THREADS` | `threads` | Bulk threads, used as given: the reserve is not subtracted, and a count above `usable` warns |
 | `RUECA_EMBED_RESERVE_CORES` | `reserve_cores` | The reserve |
 | `RUECA_EMBED_NICE` | `nice` | Niceness added to the bulk process (0–19; 0 leaves it alone) |
-| `RUECA_EMBED_BACKEND` | `backend` | `auto` (the build's GPU when it initializes) or `cpu` |
+| `RUECA_EMBED_BACKEND` | `backend` | `auto` (the build's GPU when it initializes, else the CPU), `cpu`, or a GPU by name: `metal`, `cuda`, `vulkan` (*Model registry*) |
 | `RUECA_EMBED_QUERY_THREADS` | `query_threads` | Threads of the query-time embedder, default `min(4, usable)` |
 | `RUECA_EMBED_QUERY_BACKEND` | `query_backend` | `cpu` (default) or `auto` |
 
@@ -2707,13 +2766,154 @@ symbols are still being embedded carries `vectors.missing`. At query time:
   interrupted first embed included) still publishes a lexical segment
   first; its answers are `{"mode": "lexical", "coverage": …, "eta_s": …}`.
 
+**Model registry** (RFC 0007 §18.5). The project does not pick the
+deployer's quality: it ships a catalogue, measures what it ships, gates
+only its default, and takes any compatible file.
+
+*Catalogue* (`rueca_embed::registry`). The process's catalogue is the
+manifest plus the custom entries its environment declares. Each entry has
+a **role** (`embedder`; `reranker` can be declared, and choosing one as
+the embedder is an error until the reranker stage exists) and a **tier**:
+`default` (the one preset with quality gates), `measured` (bench rows
+published in the [decisions log](decisions.md)) or `unmeasured`.
+
+*Custom models.* Two forms, both resolved when the process starts:
+
+| Variable | Meaning |
+|---|---|
+| `RUECA_EMBED_MODEL` | The embedder in use, in place of `RUECA_EMBED_PRESET`: the path of a GGUF file, or an `https://` URL |
+| `RUECA_EMBED_MODEL_SHA256` | Its sha256: required for a URL, checked for a path |
+| `RUECA_EMBED_INSTRUCTION` | Query format `Instruct: {instruction}\nQuery:{query}` |
+| `RUECA_EMBED_QUERY_PREFIX` | A fixed query prefix instead |
+| `RUECA_EMBED_DOCUMENT_PREFIX` | What every document starts with (it is in the embed key) |
+| `RUECA_EMBED_POOLING` | `last`, `cls` or `mean`, when the GGUF declares none |
+| `RUECA_MODELS_FILE` | A TOML file of `[[model]]` entries, each chosen by name |
+
+```toml
+[[model]]
+name = "acme-code-embed"        # used as custom:acme-code-embed
+role = "embedder"               # or "reranker"
+url = "https://models.acme.internal/acme-code-embed-q8.gguf"
+sha256 = "…"                    # required with `url`
+# path = "/models/acme.gguf"    # instead of `url`: used in place
+dims = 768
+pooling = "cls"                 # last | cls | mean
+query_prefix = "Represent this query for searching relevant code: "
+license = "Apache-2.0"
+```
+
+- The model of `RUECA_EMBED_MODEL` is named `custom:<file stem>`.
+- **Metadata comes from the file.** `rueca_embed::gguf` reads the GGUF
+  header without the runtime: `general.architecture`, then
+  `<arch>.embedding_length` (the width), `<arch>.context_length` and
+  `<arch>.pooling_type`. A declared `dims` or `pooling` that differs from
+  the file's is an error; a file that declares no pooling needs one.
+- **A local file is used where it is**, never copied. Its sha256 is
+  computed once and recorded next to it (`<file>.rueca-sha256`, with the
+  size and modification time it was computed for); a read-only directory
+  means it is hashed on every start.
+- **A URL is downloaded only by `rueca models pull`**, into
+  `<models>/custom-<name>/`, and verified. Until then the entry can be
+  listed and pulled, and using it names the pull.
+- A custom entry is `unmeasured`: the project publishes no number for it
+  and sets no floor.
+- The query side needs the same declaration: a segment embedded with
+  `custom:x` is searched by a process that knows `custom:x`. One that
+  does not answers lexically with a warning naming the variables; one
+  that knows it under other weights is refused by the embed key.
+
+*Validation.* Each of these is an error that names the variable, raised by
+`rueca index --embed` before anything is published and by `rueca serve`
+when it starts:
+
+- an unknown preset (the names are listed), or one that is not an embedder;
+- `RUECA_EMBED_PRESET` (or `RUECA_EMBED=<preset>`) together with
+  `RUECA_EMBED_MODEL`, or a prefix variable without it;
+- a custom file that is missing or not a GGUF file, whose sha256 differs,
+  whose width differs from `dims`, that declares no pooling, or whose
+  context is below the token budget;
+- a models file that cannot be read or parsed, with an unknown field, two
+  entries of one name, or an entry with both or neither of `url` and
+  `path`. What is wrong with one entry's weights is reported when that
+  entry is chosen, so a stale entry does not break the others;
+- `RUECA_EMBED_BACKEND` naming a backend the build lacks (the message
+  names the Cargo feature), or `RUECA_EMBED_SWITCH_COVERAGE` outside
+  0..=1.
+
+A run that does not embed looks at none of it.
+
+*Backends by name.* `RUECA_EMBED_BACKEND` = `auto` | `cpu` | `metal` |
+`cuda` | `vulkan`. `auto` uses the build's GPU backend when it
+initializes and the CPU otherwise. A name insists: `metal` exists in
+every Apple silicon build, `cuda` and `vulkan` are Cargo features (`cargo
+install rueca --features cuda`), and a named backend that does not
+initialize is an error when the model loads instead of a silent CPU run.
+Vulkan is a source-build feature only: it needs the Vulkan SDK to build
+and the loader to run, no release binary has it, and nobody has checked
+its vectors against the reference yet. Queries stay on the CPU either way
+(`RUECA_EMBED_QUERY_BACKEND`).
+
+*Switching models.* Two models never share a cache directory or a
+segment: their embed keys differ (§5.4 of the RFC). What switching adds is
+answers during the switch.
+
+1. The **target** is the configured model; the **serving** model is the
+   one in the registered segment's `vectors.meta`.
+2. When they differ, the first publication carries the serving model's
+   vectors for the symbols that still exist, read back from that model's
+   cache directory by recomputing their keys (the canonical text under
+   the serving embed key). Nothing is embedded with the serving model:
+   symbols added since are listed in `vectors.missing` and rank by the
+   lexical-only rule.
+3. The target's misses are embedded into the target's directory, in
+   batches, resumably. The progress record names both models (`serving`).
+4. When the target's coverage reaches `RUECA_EMBED_SWITCH_COVERAGE` (1.0:
+   complete) the segment is republished with the target's vectors. Below
+   1.0 it is published at the threshold, partly covered, and again when
+   complete; that applies to a cold index too.
+5. A segment has one `vectors.meta`, so it never holds two model keys; a
+   test checks every publication of a switch.
+
+| Replaced snapshot | First publication | Then |
+|---|---|---|
+| no vectors | lexical | the target, when complete (or at the threshold) |
+| the target's vectors | the target's cached vectors, the rest missing | the target, complete |
+| another model's vectors | that model's cached vectors, the rest missing | the target, when complete (or at the threshold) |
+| another model's, its cache directory gone or built by another text version | lexical | the target, when complete |
+
+What an operator sees: `rueca index` prints `switched from <preset>`;
+`rueca status` shows `qwen3-0.6b-q8 98.9% → coderank-137m 41.0% (ETA 22
+min)`; answers carry `retrieval.switch` ([tools](tools.md)).
+
+*Organizations switch together.* An organization has one model: an answer
+that fused two would rank one member's cosines against another's.
+`rueca index --org FILE --embed` therefore runs in two steps: every
+member is indexed with the flip **held** (its vectors go to the cache and
+it keeps publishing what it served), then the held members are
+republished, which embeds nothing, and the organization layer is updated
+once, so one generation replaces every member's segment. A failure in the
+first step flips nothing. Indexing one member on its own (`--org FILE PATH
+--embed`, or a plain `rueca index PATH --embed` of a member) holds its
+flip while another member serves another model, and says so. Ref
+snapshots of an organization stay lexical.
+
+*Garbage collection.* `rueca vectors gc` deletes the cache directories
+nothing uses. A directory is kept while a segment in the store has its
+vectors (every segment file is read, registered or not: an organization
+generation may pin one the catalog replaced) or a progress record names
+it (the target of a switch, which no segment has yet); and, unreferenced,
+for a grace period after its last write (24 h; `--grace 0` deletes at
+once), so switching back within a day costs nothing. Under
+`RUECA_VECTOR_DIR`, which other stores may share, only a directory named
+with `--key` is deleted. `--dry-run` reports.
+
 **Enabling it.** Semantic search is **off unless an argument or the
 environment enables it**:
 
 | Source | Enables | Disables | Picks the preset |
 |---|---|---|---|
 | argument | `--embed`, `--embed=PRESET` | `--no-embed` | `--embed=PRESET` |
-| environment | `RUECA_EMBED=1` (`true`, `on`, `yes`), `RUECA_EMBED=<preset>` | `RUECA_EMBED` unset, empty, `0`, `false`, `off`, `no` | `RUECA_EMBED=<preset>`, then `RUECA_EMBED_PRESET` |
+| environment | `RUECA_EMBED=1` (`true`, `on`, `yes`), `RUECA_EMBED=<preset>` | `RUECA_EMBED` unset, empty, `0`, `false`, `off`, `no` | `RUECA_EMBED=<preset>`, then `RUECA_EMBED_MODEL` (a custom model) or `RUECA_EMBED_PRESET` |
 | `[retrieval]` in `<store>/rueca.toml` | never | — | `preset` (unless `"off"`) |
 
 Precedence is argument > environment > file > built-in default
@@ -2732,7 +2932,12 @@ normalization = "minmax"   # or "theoretical"
 ```
 
 `RUECA_FUSION_ALPHA`, `RUECA_FUSION_N` and `RUECA_FUSION_NORM` override the
-fusion keys (experiment knobs for the bench's sweep).
+fusion keys (experiment knobs for the bench's sweep). `RUECA_VECTOR_MASK`
+is a measurement knob too: a share in `[0, 1)` answers as if only that
+share of each snapshot's vectors existed, hiding the others by vector key
+and scoring them by the lexical-only rule. A cold embed runs in key order,
+so a mask of 0.5 is what a snapshot published at 50% coverage answers; the
+bench measures partial coverage with it (`RUECA_BENCH_VECTOR_MASK`).
 
 **Tests** never download weights: `rueca_index::index_worktree_with_embedder`
 / `refs::index_ref_with_embedder` and `rueca_query::Engine::with_query_embedder`

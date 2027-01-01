@@ -93,7 +93,9 @@ pub mod org;
 pub mod refs;
 pub mod vectors;
 
-pub use vectors::{EmbedConfig, EmbedHooks, EmbedderLoader, Interrupted, PresetLoader, ProgressSink, VectorsReport};
+pub use vectors::{
+    EmbedConfig, EmbedHooks, EmbedderLoader, Flip, Interrupted, PresetLoader, ProgressSink, VectorsReport,
+};
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct IndexOptions {
@@ -528,12 +530,14 @@ struct Published {
     embed_ms: u64,
 }
 
-/// Writes and registers the segment (RFC 0007 §18.4): once with its
+/// Writes and registers the segment (RFC 0007 §18.4, §18.5): once with its
 /// vectors when the pass found every vector cached; else a first segment,
 /// then (after embedding the misses) a copy with every vector that replaces
-/// it. The first segment is lexical on a cold embed, and carries the cached
-/// vectors when the snapshot it replaces had vectors of the same model, so
-/// queries stay hybrid.
+/// it. The first segment ([`vectors::First`]) is lexical on a cold embed;
+/// it carries the cached vectors when the snapshot it replaces served the
+/// same model, and that other model's vectors when it served another one,
+/// so queries stay hybrid. A switch coverage below 1 adds a publication in
+/// between; a held flip ([`vectors::Flip::Hold`]) stops before the last.
 fn publish(
     graph: &rueca_model::ResolvedGraph,
     source: &dyn ContentSource,
@@ -542,44 +546,55 @@ fn publish(
     loader: &dyn EmbedderLoader,
     register: &dyn Fn(&SegmentMeta) -> anyhow::Result<()>,
 ) -> anyhow::Result<Published> {
+    use vectors::First;
     let t = Instant::now();
-    if let Some(p) = pass.as_ref().filter(|p| p.all_cached()) {
-        let vw = p.build(false)?;
-        let meta =
-            rueca_segment::write_segment_with(graph, source, &store.dir, Some(&vw)).context("writing segment")?;
+    let write = |vw: Option<&rueca_segment::VectorsWrite>| -> anyhow::Result<SegmentMeta> {
+        let meta = rueca_segment::write_segment_with(graph, source, &store.dir, vw).context("writing segment")?;
         register(&meta)?;
-        let write_ms = t.elapsed().as_millis() as u64;
-        let report = pass.map(|p| p.finish(1, 0));
-        return Ok(Published { meta, vectors: report, write_ms, embed_ms: 0 });
-    }
-    let kept = match pass.as_ref().filter(|p| p.keeps_vectors()) {
-        Some(p) => Some(p.build(true)?),
-        None => None,
+        Ok(meta)
     };
-    let first =
-        rueca_segment::write_segment_with(graph, source, &store.dir, kept.as_ref()).context("writing segment")?;
-    register(&first)?;
-    let write_ms = t.elapsed().as_millis() as u64;
     let Some(mut p) = pass else {
-        return Ok(Published { meta: first, vectors: None, write_ms, embed_ms: 0 });
+        let meta = write(None)?;
+        return Ok(Published { meta, vectors: None, write_ms: t.elapsed().as_millis() as u64, embed_ms: 0 });
     };
-    let kept = kept.map_or(0, |k| k.len() as u64);
+    let carried = match p.first() {
+        First::Complete => Some(p.build(false)?),
+        First::Target => Some(p.build(true)?),
+        First::Serving => Some(p.build_serving()?),
+        First::Lexical => None,
+    };
+    let first = write(carried.as_ref())?;
+    let write_ms = t.elapsed().as_millis() as u64;
+    if p.first() == First::Complete {
+        return Ok(Published { meta: first, vectors: Some(p.finish(1, 0)), write_ms, embed_ms: 0 });
+    }
+    let kept = carried.map_or(0, |k| k.len() as u64);
+    let what = match p.first() {
+        First::Serving => "the segment with the previous model's vectors is published",
+        First::Target => "the segment with the vectors that existed is published",
+        _ => "the lexical segment is published",
+    };
     let t = Instant::now();
     let required = p.required();
-    let republished = p.embed_misses(loader).and_then(|()| {
-        let vw = p.build(false)?;
-        let seg = store.open_segment(&first.id)?;
-        Ok(store.republish_with_vectors(&seg, &vw)?)
-    });
-    let what = if kept > 0 {
-        "the segment with the vectors that existed is published"
-    } else {
-        "the lexical segment is published"
+    // The registered segment, replaced by each publication that follows.
+    let current = std::cell::RefCell::new(first);
+    let publications = std::cell::Cell::new(1_u32);
+    let republish = |p: &vectors::Pass, partial: bool| -> anyhow::Result<()> {
+        let vw = p.build(partial)?;
+        let seg = store.open_segment(&current.borrow().id)?;
+        let meta = store.republish_with_vectors(&seg, &vw)?;
+        register(&meta)?;
+        current.replace(meta);
+        publications.set(publications.get() + 1);
+        Ok(())
     };
-    match republished.and_then(|meta| register(&meta).map(|()| meta)) {
-        Ok(meta) => {
+    let embedded = p.embed_misses(loader, &mut |p| republish(p, true));
+    let done = embedded.and_then(|()| if p.held() { Ok(()) } else { republish(&p, false) });
+    let meta = current.into_inner();
+    match done {
+        Ok(()) => {
             let embed_ms = t.elapsed().as_millis() as u64;
-            Ok(Published { meta, vectors: Some(p.finish(2, kept)), write_ms, embed_ms })
+            Ok(Published { meta, vectors: Some(p.finish(publications.get(), kept)), write_ms, embed_ms })
         }
         Err(e) if e.downcast_ref::<vectors::Interrupted>().is_some() => Err(e.context(what)),
         Err(e) => {
@@ -588,7 +603,7 @@ fn publish(
                 return Err(e.context(format!("embedding ({what})")));
             }
             warn!("vectors not published ({what}): {e:#}");
-            Ok(Published { meta: first, vectors: None, write_ms, embed_ms: t.elapsed().as_millis() as u64 })
+            Ok(Published { meta, vectors: None, write_ms, embed_ms: t.elapsed().as_millis() as u64 })
         }
     }
 }

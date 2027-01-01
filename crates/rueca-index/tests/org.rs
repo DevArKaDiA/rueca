@@ -39,6 +39,7 @@ fn index_org_then_one_member() {
         budget: Default::default(),
         threads: Some(2),
         only: None,
+        embed: None,
     };
     let r = index_org(&opts).unwrap();
     assert_eq!(r.indexed.len(), 2);
@@ -135,6 +136,7 @@ fn url_members_are_cloned() {
         budget: Default::default(),
         threads: Some(1),
         only: None,
+        embed: None,
     };
     let r = index_org(&opts).unwrap();
     assert_eq!(r.update.added, ["local/remote"]);
@@ -269,6 +271,7 @@ fn refs_in_an_organization() {
         budget: Default::default(),
         threads: Some(2),
         only: None,
+        embed: None,
     };
 
     // Every member at its default and at its branch.
@@ -414,6 +417,7 @@ fn symlinked_members_keep_their_git_id() {
         budget: Default::default(),
         threads: Some(1),
         only: None,
+        embed: None,
     };
     let r = index_org(&opts).unwrap();
     assert_eq!(r.update.added, ["github.com/pallets/click"]);
@@ -452,6 +456,7 @@ fn refs_of_no_member_are_reported() {
         budget: Default::default(),
         threads: Some(1),
         only: Some(root.clone()),
+        embed: None,
     };
     let r = index_org_ref(&opts, "feature", false).unwrap();
     assert!(r.update.refs_added.is_empty());
@@ -467,4 +472,147 @@ fn refs_of_no_member_are_reported() {
     let r = index_org(&opts).unwrap();
     assert_eq!(r.update.refs_added, ["local/click@feature"]);
     assert!(r.update.unowned_refs.is_empty(), "{:?}", r.update.unowned_refs);
+}
+
+// ---------------------------------------------------------------------------
+// Embedding an organization: members switch model together (RFC 0007 §18.5)
+// ---------------------------------------------------------------------------
+
+mod embed {
+    use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rueca_embed::hashing::HashingEmbedder;
+    use rueca_embed::{Embedder, ModelMeta};
+    use rueca_index::org::{OrgConfig, OrgIndexOptions, held_by_org, index_org_with_embedder};
+    use rueca_index::vectors::TEXT_BUILDER_VERSION;
+    use rueca_index::{EmbedConfig, EmbedderLoader};
+    use rueca_segment::Store;
+    use rueca_segment::org::current_generation;
+
+    use super::write;
+
+    /// A model of its own width and name; `fail_at` makes its n-th load
+    /// fail (1-based), as a member whose embedding does not finish.
+    struct Model {
+        dims: usize,
+        name: &'static str,
+        fail_at: Option<usize>,
+        loads: AtomicUsize,
+    }
+
+    impl Model {
+        fn new(dims: usize, name: &'static str, fail_at: Option<usize>) -> Model {
+            Model { dims, name, fail_at, loads: AtomicUsize::new(0) }
+        }
+
+        fn hashing(&self, cfg: &EmbedConfig) -> HashingEmbedder {
+            HashingEmbedder::new(self.dims, TEXT_BUILDER_VERSION, cfg.max_tokens).named(self.name)
+        }
+    }
+
+    impl EmbedderLoader for Model {
+        fn describe(&self, cfg: &EmbedConfig) -> anyhow::Result<ModelMeta> {
+            Ok(self.hashing(cfg).meta().clone())
+        }
+        fn check(&self, _: &EmbedConfig) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn load(&self, cfg: &EmbedConfig) -> anyhow::Result<Box<dyn Embedder>> {
+            let n = self.loads.fetch_add(1, Ordering::SeqCst) + 1;
+            anyhow::ensure!(self.fail_at != Some(n), "out of memory");
+            Ok(Box::new(self.hashing(cfg)))
+        }
+    }
+
+    /// The preset each member's segment serves in the organization's
+    /// current generation, by repository (`-`: lexical).
+    fn served(store: &Path) -> Vec<(String, String)> {
+        let st = Store::open(store).unwrap();
+        let g = current_generation(store, "acme").unwrap().unwrap();
+        g.repos
+            .iter()
+            .map(|r| {
+                let seg = st.open_segment(&r.default.segment_id).unwrap();
+                (r.repo.clone(), seg.vectors_meta().map_or_else(|| "-".to_string(), |m| m.preset.clone()))
+            })
+            .collect()
+    }
+
+    fn pair(a: &str, b: &str) -> Vec<(String, String)> {
+        vec![("local/billing".to_string(), a.to_string()), ("local/payments".to_string(), b.to_string())]
+    }
+
+    #[test]
+    fn members_switch_model_in_one_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let store = base.join("store");
+        write(&base.join("billing"), "billing/invoice.py", "def issue_invoice(order):\n    return order\n");
+        write(&base.join("payments"), "payments/charge.py", "def charge_card(card):\n    return card\n");
+        let file = base.join("rueca-org.toml");
+        fs::write(&file, "name = \"acme\"\n[[repo]]\npath = \"billing\"\n[[repo]]\npath = \"payments\"\n").unwrap();
+        let opts = |name: &str, only: Option<&str>| OrgIndexOptions {
+            config: OrgConfig::load(&file).unwrap(),
+            store: store.clone(),
+            budget: Default::default(),
+            threads: Some(2),
+            only: only.map(|m| base.join(m)),
+            embed: Some(EmbedConfig { preset: name.into(), ..EmbedConfig::default() }),
+        };
+
+        // A first embed: every member is embedded, then all are published
+        // with their vectors, in the organization's first generation.
+        let old = Model::new(64, "old-model", None);
+        let r = index_org_with_embedder(&opts("old-model", None), &old).unwrap();
+        assert!(r.held.is_empty());
+        assert!(r.indexed.iter().all(|m| m.vectors.as_ref().is_some_and(|v| v.embedded == 1 && !v.held)));
+        assert_eq!((r.update.generation, served(&store)), (1, pair("old-model", "old-model")));
+
+        // Another model, and the second member's embedding fails: no member
+        // flips, and the organization keeps its generation.
+        let failing = Model::new(48, "new-model", Some(2));
+        let err = index_org_with_embedder(&opts("new-model", None), &failing).unwrap_err();
+        assert!(format!("{err:#}").contains("out of memory"), "{err:#}");
+        assert_eq!(current_generation(&store, "acme").unwrap().unwrap().generation, 1);
+        assert_eq!(served(&store), pair("old-model", "old-model"));
+        let st = Store::open(&store).unwrap();
+        for e in st.entries().unwrap() {
+            let seg = st.open_segment(&e.segment_id).unwrap();
+            assert_eq!(seg.vectors_meta().map(|m| m.preset.as_str()), Some("old-model"), "{}", e.repo);
+        }
+
+        // The same command again: the first member's vectors are cached,
+        // the second is embedded, and both flip in one generation.
+        let new = Model::new(48, "new-model", None);
+        let r = index_org_with_embedder(&opts("new-model", None), &new).unwrap();
+        assert_eq!(new.loads.load(Ordering::SeqCst), 1, "only the member that was missing loads the model");
+        assert!(r.held.is_empty());
+        let embedded: Vec<u64> = r.indexed.iter().map(|m| m.vectors.as_ref().unwrap().embedded).collect();
+        assert_eq!(embedded, [0, 1]);
+        assert!(r.indexed.iter().all(|m| m.vectors.as_ref().is_some_and(|v| !v.held)));
+        assert_eq!((r.update.generation, served(&store)), (2, pair("new-model", "new-model")));
+
+        // One member alone cannot leave the others on another model: its
+        // vectors are embedded and held back, and the report says why.
+        let third = Model::new(32, "third-model", None);
+        let r = index_org_with_embedder(&opts("third-model", Some("billing")), &third).unwrap();
+        assert_eq!(r.held.len(), 1);
+        assert!(r.held[0].contains("local/billing") && r.held[0].contains("local/payments serves `new-model`"));
+        assert!(r.indexed[0].vectors.as_ref().unwrap().held);
+        assert_eq!(served(&store), pair("new-model", "new-model"));
+        // The same rule for a plain `rueca index <member>`: it asks first.
+        let key = |m: &Model| m.hashing(&EmbedConfig::default()).meta().embed_key.to_string();
+        let why = held_by_org(&store, &base.join("billing"), &key(&third)).unwrap().expect("held");
+        assert!(why.contains("organization `acme`") && why.contains("local/payments serves `new-model`"), "{why}");
+        assert_eq!(held_by_org(&store, &base.join("billing"), &key(&new)).unwrap(), None);
+        assert_eq!(held_by_org(&store, &base.join("elsewhere"), &key(&third)).unwrap(), None);
+        // Indexing every member finishes the switch; the held one is cached.
+        let third = Model::new(32, "third-model", None);
+        let r = index_org_with_embedder(&opts("third-model", None), &third).unwrap();
+        assert_eq!(third.loads.load(Ordering::SeqCst), 1);
+        assert!(r.held.is_empty());
+        assert_eq!(served(&store), pair("third-model", "third-model"));
+    }
 }

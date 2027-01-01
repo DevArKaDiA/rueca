@@ -21,6 +21,13 @@
 //! | `RUECA_EMBED_QUERY_BACKEND` | `query_backend` | `cpu` |
 //! | `RUECA_EMBED_NICE` | `nice` | 10 (0 for `rueca embed`) |
 //! | `RUECA_EMBED_BACKEND` | `backend` | `auto` |
+//! | `RUECA_EMBED_SWITCH_COVERAGE` | `switch_coverage` | `1.0` |
+//!
+//! `RUECA_EMBED_BACKEND` is `auto` (the build's GPU backend if it
+//! initializes, else the CPU), `cpu`, or a named GPU backend: `metal`,
+//! `cuda`, `vulkan`. A named backend the build lacks is an error naming
+//! the Cargo feature, and one that does not initialize is an error when
+//! the model loads: asking for a GPU never falls back to the CPU silently.
 //!
 //! The environment wins over the file; a command-line argument wins over
 //! both. Nothing here needs the `embeddings` feature.
@@ -38,9 +45,15 @@ pub const QUERY_THREADS_ENV: &str = "RUECA_EMBED_QUERY_THREADS";
 pub const QUERY_BACKEND_ENV: &str = "RUECA_EMBED_QUERY_BACKEND";
 /// Niceness added to a bulk embedding process; `0` disables.
 pub const NICE_ENV: &str = "RUECA_EMBED_NICE";
-/// Backend of bulk embedding: `auto` or `cpu`.
+/// Backend of bulk embedding: `auto`, `cpu`, `metal`, `cuda` or `vulkan`.
 pub const BACKEND_ENV: &str = "RUECA_EMBED_BACKEND";
 
+/// Share of a snapshot's symbols a newly chosen model must cover before
+/// its vectors are published, in `[0, 1]` (RFC 0007 §18.5).
+pub const SWITCH_COVERAGE_ENV: &str = "RUECA_EMBED_SWITCH_COVERAGE";
+
+/// Default switch coverage: a model is published when it is complete.
+pub const DEFAULT_SWITCH_COVERAGE: f64 = 1.0;
 /// Default niceness added to a bulk embedding process.
 pub const DEFAULT_NICE: i32 = 10;
 /// Most threads the query-time embedder uses by default.
@@ -122,7 +135,7 @@ pub fn query_threads(usable: usize, explicit: Option<usize>) -> usize {
     explicit.unwrap_or_else(|| usable.min(DEFAULT_QUERY_THREADS)).max(1)
 }
 
-/// Where a model runs when the build has a GPU backend.
+/// Where a model runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackendChoice {
     /// The GPU backend of the build if it initializes, else the CPU.
@@ -130,15 +143,89 @@ pub enum BackendChoice {
     /// The CPU, in every build.
     #[default]
     Cpu,
+    /// Apple's Metal, or an error.
+    Metal,
+    /// NVIDIA's CUDA (Cargo feature `cuda`), or an error.
+    Cuda,
+    /// Vulkan (Cargo feature `vulkan`, source builds only), or an error.
+    Vulkan,
+}
+
+/// The GPU backend compiled into this build, if any: CUDA or Vulkan by
+/// Cargo feature, Metal in every Apple silicon build with the runtime.
+#[must_use]
+pub fn built_gpu() -> Option<crate::Backend> {
+    if cfg!(feature = "cuda") {
+        Some(crate::Backend::Cuda)
+    } else if cfg!(feature = "vulkan") {
+        Some(crate::Backend::Vulkan)
+    } else if cfg!(all(feature = "embeddings", target_os = "macos", target_arch = "aarch64")) {
+        Some(crate::Backend::Metal)
+    } else {
+        None
+    }
 }
 
 impl BackendChoice {
+    /// Parses a bulk backend: every name.
     fn parse(name: &str, value: &str) -> Result<BackendChoice> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(BackendChoice::Auto),
+            "cpu" => Ok(BackendChoice::Cpu),
+            "metal" => Ok(BackendChoice::Metal),
+            "cuda" => Ok(BackendChoice::Cuda),
+            "vulkan" => Ok(BackendChoice::Vulkan),
+            other => {
+                Err(Error::Invalid(format!("{name} = `{other}`: expected `auto`, `cpu`, `metal`, `cuda` or `vulkan`")))
+            }
+        }
+    }
+
+    /// Parses a query backend: `cpu` or `auto` (RFC 0007 §18.2).
+    fn parse_query(name: &str, value: &str) -> Result<BackendChoice> {
         match value.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(BackendChoice::Auto),
             "cpu" => Ok(BackendChoice::Cpu),
             other => Err(Error::Invalid(format!("{name} = `{other}`: expected `cpu` or `auto`"))),
         }
+    }
+
+    /// The GPU backend this choice insists on, if any.
+    #[must_use]
+    pub fn named_gpu(self) -> Option<crate::Backend> {
+        match self {
+            BackendChoice::Metal => Some(crate::Backend::Metal),
+            BackendChoice::Cuda => Some(crate::Backend::Cuda),
+            BackendChoice::Vulkan => Some(crate::Backend::Vulkan),
+            BackendChoice::Auto | BackendChoice::Cpu => None,
+        }
+    }
+
+    /// Checks a named GPU backend against the one the build has (`built`,
+    /// [`built_gpu`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] naming the variable, what the build has and the
+    /// Cargo feature that adds the backend.
+    pub fn check_build(self, name: &str, built: Option<crate::Backend>) -> Result<()> {
+        let Some(wanted) = self.named_gpu() else { return Ok(()) };
+        if built == Some(wanted) {
+            return Ok(());
+        }
+        let has = built.map_or_else(|| "cpu".to_string(), |b| format!("cpu, {}", b.as_str()));
+        let how = match wanted {
+            crate::Backend::Metal => "Metal is in every Apple silicon build and nowhere else".to_string(),
+            other => format!(
+                "build from source with the Cargo feature `{0}` (`cargo install rueca --features {0}`)",
+                other.as_str()
+            ),
+        };
+        Err(Error::Invalid(format!(
+            "{name} = `{}`: this build has no {} backend (it has: {has}); {how}",
+            wanted.as_str(),
+            wanted.as_str()
+        )))
     }
 
     /// Whether the model is kept off the GPU.
@@ -150,7 +237,7 @@ impl BackendChoice {
 
 /// The budget settings in effect: environment over `[retrieval]`; `None`
 /// is "not set", resolved by [`Settings::bulk`] and [`Settings::query`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Settings {
     /// `RUECA_EMBED_THREADS` / `threads`.
     pub threads: Option<usize>,
@@ -164,6 +251,8 @@ pub struct Settings {
     pub nice: Option<i32>,
     /// `RUECA_EMBED_BACKEND` / `backend`.
     pub backend: Option<BackendChoice>,
+    /// `RUECA_EMBED_SWITCH_COVERAGE` / `switch_coverage`.
+    pub switch_coverage: Option<f64>,
 }
 
 /// What a bulk embedding run uses.
@@ -179,6 +268,9 @@ pub struct BulkBudget {
     pub nice: i32,
     /// Keep the model off the GPU.
     pub cpu: bool,
+    /// A GPU backend was named: failing to initialize it is an error, not
+    /// a fall back to the CPU.
+    pub require_gpu: bool,
     /// The thread count was given and exceeds `usable`.
     pub oversubscribed: bool,
 }
@@ -210,13 +302,18 @@ impl Settings {
                 })
                 .transpose()
         };
-        let backend = |k: &str, file: Option<&str>| -> Result<Option<BackendChoice>> {
+        type Parse = fn(&str, &str) -> Result<BackendChoice>;
+        let backend = |k: &str, file: Option<&str>, parse: Parse| -> Result<Option<BackendChoice>> {
             match (var(k), file) {
-                (Some(v), _) => BackendChoice::parse(k, &v).map(Some),
-                (None, Some(v)) => BackendChoice::parse(k, v).map(Some),
+                (Some(v), _) => parse(k, &v).map(Some),
+                (None, Some(v)) => parse(k, v).map(Some),
                 (None, None) => Ok(None),
             }
         };
+        let bulk_backend = backend(BACKEND_ENV, config.backend.as_deref(), BackendChoice::parse)?;
+        if let Some(b) = bulk_backend {
+            b.check_build(BACKEND_ENV, built_gpu())?;
+        }
         let nice = match var(NICE_ENV) {
             Some(v) => Some(
                 v.parse::<i32>()
@@ -229,6 +326,16 @@ impl Settings {
         if nice.is_some_and(|n| !(0..=19).contains(&n)) {
             return Err(Error::Invalid("[retrieval] nice: expected 0..=19".into()));
         }
+        let in_unit = |x: &f64| (0.0..=1.0).contains(x);
+        let switch_coverage = match var(SWITCH_COVERAGE_ENV) {
+            Some(v) => Some(v.parse::<f64>().ok().filter(in_unit).ok_or_else(|| {
+                Error::Invalid(format!("{SWITCH_COVERAGE_ENV} = `{v}`: expected a number within 0..=1"))
+            })?),
+            None => config.switch_coverage,
+        };
+        if switch_coverage.is_some_and(|x| !in_unit(&x)) {
+            return Err(Error::Invalid("[retrieval] switch_coverage: expected a number within 0..=1".into()));
+        }
         if config.threads == Some(0) || config.query_threads == Some(0) {
             return Err(Error::Invalid("[retrieval] threads and query_threads must be ≥ 1 when set".into()));
         }
@@ -236,9 +343,10 @@ impl Settings {
             threads: count(THREADS_ENV, 1)?.or(config.threads),
             reserve_cores: count(RESERVE_ENV, 0)?.or(config.reserve_cores),
             query_threads: count(QUERY_THREADS_ENV, 1)?.or(config.query_threads),
-            query_backend: backend(QUERY_BACKEND_ENV, config.query_backend.as_deref())?,
+            query_backend: backend(QUERY_BACKEND_ENV, config.query_backend.as_deref(), BackendChoice::parse_query)?,
             nice,
-            backend: backend(BACKEND_ENV, config.backend.as_deref())?,
+            backend: bulk_backend,
+            switch_coverage,
         })
     }
 
@@ -266,8 +374,15 @@ impl Settings {
             threads,
             nice: self.nice.unwrap_or_else(|| ctx.nice()),
             cpu: self.backend.unwrap_or(BackendChoice::Auto).cpu(),
+            require_gpu: self.backend.is_some_and(|b| b.named_gpu().is_some()),
             oversubscribed: explicit.is_some() && threads > usable,
         }
+    }
+
+    /// The switch coverage in effect.
+    #[must_use]
+    pub fn switch_coverage(&self) -> f64 {
+        self.switch_coverage.unwrap_or(DEFAULT_SWITCH_COVERAGE)
     }
 
     /// The budget of the query-time embedder on `cores`.
@@ -466,6 +581,7 @@ mod tests {
             query_backend: Some("auto".into()),
             nice: Some(5),
             backend: Some("cpu".into()),
+            switch_coverage: Some(0.9),
             ..RetrievalConfig::default()
         };
         let none = |_: &str| None;
@@ -479,8 +595,11 @@ mod tests {
                 query_backend: Some(BackendChoice::Auto),
                 nice: Some(5),
                 backend: Some(BackendChoice::Cpu),
+                switch_coverage: Some(0.9),
             }
         );
+        assert!((s.switch_coverage() - 0.9).abs() < 1e-12);
+        assert!((Settings::default().switch_coverage() - 1.0).abs() < 1e-12);
         let env = |k: &str| {
             Some(
                 match k {
@@ -490,6 +609,7 @@ mod tests {
                     QUERY_BACKEND_ENV => "CPU",
                     NICE_ENV => "0",
                     BACKEND_ENV => "auto",
+                    SWITCH_COVERAGE_ENV => " 0.5 ",
                     _ => return None,
                 }
                 .to_string(),
@@ -505,6 +625,7 @@ mod tests {
                 query_backend: Some(BackendChoice::Cpu),
                 nice: Some(0),
                 backend: Some(BackendChoice::Auto),
+                switch_coverage: Some(0.5),
             }
         );
         // Empty values are "not set".
@@ -521,9 +642,14 @@ mod tests {
             (RESERVE_ENV, "-1"),
             (QUERY_THREADS_ENV, "0"),
             (QUERY_BACKEND_ENV, "metal"),
-            (BACKEND_ENV, "vulkan"),
+            (QUERY_BACKEND_ENV, "cuda"),
+            (BACKEND_ENV, "opencl"),
             (NICE_ENV, "20"),
             (NICE_ENV, "-5"),
+            (SWITCH_COVERAGE_ENV, "1.5"),
+            (SWITCH_COVERAGE_ENV, "-0.1"),
+            (SWITCH_COVERAGE_ENV, "most"),
+            (SWITCH_COVERAGE_ENV, "NaN"),
         ] {
             let env = move |name: &str| (name == k).then(|| v.to_string());
             let e = Settings::resolve(&d, &env).unwrap_err().to_string();
@@ -533,6 +659,47 @@ mod tests {
         assert!(Settings::resolve(&bad, &|_| None).is_err());
         let bad = RetrievalConfig { threads: Some(0), ..RetrievalConfig::default() };
         assert!(Settings::resolve(&bad, &|_| None).is_err());
+        let bad = RetrievalConfig { switch_coverage: Some(2.0), ..RetrievalConfig::default() };
+        assert!(Settings::resolve(&bad, &|_| None).unwrap_err().to_string().contains("switch_coverage"));
+        let bad = RetrievalConfig { backend: Some("gpu".into()), ..RetrievalConfig::default() };
+        let e = Settings::resolve(&bad, &|_| None).unwrap_err().to_string();
+        assert!(e.contains("`auto`, `cpu`, `metal`, `cuda` or `vulkan`"), "{e}");
+    }
+
+    /// A named GPU backend is the build's or an error that says how to get
+    /// it; `auto` and `cpu` are always accepted.
+    #[test]
+    fn a_named_backend_must_be_in_the_build() {
+        use crate::Backend;
+        let name = BACKEND_ENV;
+        for choice in [BackendChoice::Auto, BackendChoice::Cpu] {
+            for built in [None, Some(Backend::Metal), Some(Backend::Cuda)] {
+                assert!(choice.check_build(name, built).is_ok());
+            }
+        }
+        assert!(BackendChoice::Metal.check_build(name, Some(Backend::Metal)).is_ok());
+        assert!(BackendChoice::Cuda.check_build(name, Some(Backend::Cuda)).is_ok());
+        assert!(BackendChoice::Vulkan.check_build(name, Some(Backend::Vulkan)).is_ok());
+        let e = BackendChoice::Cuda.check_build(name, Some(Backend::Metal)).unwrap_err().to_string();
+        assert!(e.contains("RUECA_EMBED_BACKEND = `cuda`") && e.contains("no cuda backend"), "{e}");
+        assert!(e.contains("it has: cpu, metal") && e.contains("--features cuda"), "{e}");
+        let e = BackendChoice::Vulkan.check_build(name, None).unwrap_err().to_string();
+        assert!(e.contains("it has: cpu") && e.contains("Cargo feature `vulkan`"), "{e}");
+        let e = BackendChoice::Metal.check_build(name, Some(Backend::Cuda)).unwrap_err().to_string();
+        assert!(e.contains("no metal backend") && e.contains("Apple silicon"), "{e}");
+        // The build's own backend, by name, is accepted from the
+        // environment; any other name is refused there.
+        for (value, backend) in [("metal", Backend::Metal), ("cuda", Backend::Cuda), ("vulkan", Backend::Vulkan)] {
+            let env = move |k: &str| (k == BACKEND_ENV).then(|| value.to_string());
+            let r = Settings::resolve(&RetrievalConfig::default(), &env);
+            assert_eq!(r.is_ok(), built_gpu() == Some(backend), "{value}");
+            if let Ok(s) = r {
+                let b = s.bulk(Context::Index, Cores { physical: 8, available: 8 }, None);
+                assert!(b.require_gpu && !b.cpu);
+            }
+        }
+        let auto = Settings::default().bulk(Context::Index, Cores { physical: 8, available: 8 }, None);
+        assert!(!auto.require_gpu);
     }
 
     #[test]

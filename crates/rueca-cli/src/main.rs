@@ -4,7 +4,7 @@
 //! ```text
 //! rueca index [PATH] [--store DIR] [--repo ID] [--json]
 //! rueca index [PATH] --ref NAME [--remove] [--store DIR] [--repo ID] [--json]
-//! rueca index --org FILE [PATH] [--store DIR] [--json]
+//! rueca index --org FILE [PATH] [--embed[=PRESET]] [--store DIR] [--json]
 //! rueca index --org FILE PATH --ref NAME [--remove] [--store DIR] [--json]
 //! rueca query <TOOL> '<JSON ARGS>' [--root PATH | --org FILE|NAME] [--store DIR] [--pretty] [--text]
 //! rueca query execute '<JSON ARGS>' --experimental-code-mode [--code-file FILE|-] [...]
@@ -17,7 +17,8 @@
 //!                 [--kind http|rpc|topic] [--query TEXT] [--limit N] [--store DIR] [--json | --text]
 //! rueca embed [--preset P] [--dims N] [--max-tokens N] [--batch N] [--cpu] [--threads N] [--instruction TEXT]
 //!             [--input FILE|-] [--output FILE|-] [--format jsonl|f32le] [--info | --bench | --text TEXT [--query]]
-//! rueca models list | pull [PRESET] | rm PRESET | path PRESET
+//! rueca models list | pull [PRESET] | import PRESET FILE | rm PRESET | path PRESET
+//! rueca vectors gc [--grace DURATION] [--dry-run] [--key EMBED_KEY]...
 //! ```
 //!
 //! `--store`, `--root`, `--org`, `-v`, `--json` and `--pretty` are global
@@ -63,12 +64,16 @@
 //! go to stdout as `[telemetry]` says (JSON by default), filtered by
 //! `RUECA_LOG` (else `-v`, else `info`).
 //!
-//! `models` manages embedding weights (RFC 0007 §4.4, crate `rueca-embed`):
-//! `pull` downloads a preset's GGUF file and checks its sha256; nothing else
-//! downloads weights. `embed` turns JSON lines into vectors with a preset
-//! whose weights were pulled (the batch entry point of the bench's vector
-//! arm). Both need the `embeddings` feature (on by default) to download or
-//! embed.
+//! `models` manages the model catalogue and its weights (RFC 0007 §4.4,
+//! §18.5, crate `rueca-embed`): `list` shows every preset and custom model
+//! (`RUECA_EMBED_MODEL`, `RUECA_MODELS_FILE`) with its role, tier and
+//! measured CPU rate; `pull` downloads a model's GGUF file and checks its
+//! sha256 (nothing else downloads weights); `import` registers a local
+//! file with the pinned sha256. `embed` turns JSON lines into vectors with
+//! a model whose weights are at hand (the batch entry point of the bench's
+//! vector arm). Both need the `embeddings` feature (on by default) to
+//! download or embed. `vectors gc` deletes the vector cache directories no
+//! snapshot uses: what a model switch leaves behind.
 //!
 //! Code mode (RFC 0009, experimental): `mcp --experimental-code-mode` (or
 //! `RUECA_EXPERIMENTAL_CODE_MODE=1`) also serves the `execute` and
@@ -94,6 +99,7 @@ mod models;
 mod progress;
 mod serve;
 mod service;
+mod vectors;
 
 use clap::{Parser, Subcommand};
 use rueca_segment::org::OrgGeneration;
@@ -301,10 +307,15 @@ Example: rueca query trace '{\"qualified_name\": \"InvoiceService.issue\", \"dir
     /// preset (RFC 0007): the batch entry point of the bench's vector arm.
     /// Needs the preset's weights (`rueca models pull`).
     Embed(embed::EmbedArgs),
-    /// Manage embedding model weights: list, pull, rm, path.
+    /// Manage embedding model weights: list, pull, import, rm, path.
     Models {
         #[command(subcommand)]
         command: models::ModelsCommand,
+    },
+    /// Manage the store's vector cache: gc.
+    Vectors {
+        #[command(subcommand)]
+        command: vectors::VectorsCommand,
     },
 }
 
@@ -318,18 +329,21 @@ fn main() -> ExitCode {
     }
     init_logging(cli.verbose, matches!(cli.command, Command::Mcp { .. }));
     let store = cli.store.clone().unwrap_or_else(Store::default_dir);
+    install_catalogue(&store);
     let result = match cli.command {
         Command::Index { path, repo, threads, ref_name, remove, embed, no_embed } => {
             let out = Output { json: cli.json, pretty: cli.pretty };
             let arg = embed_arg(embed.as_deref(), no_embed);
             match (cli.org, ref_name) {
-                (Some(_), _) if matches!(arg, rueca_embed::EmbedArg::On(_)) => {
-                    Err(anyhow::anyhow!("--embed is not supported with --org yet (RFC 0007 phase 3)"))
-                }
+                (Some(_), Some(_)) if matches!(arg, rueca_embed::EmbedArg::On(_)) => Err(anyhow::anyhow!(
+                    "--embed is not supported with --org and --ref: the ref snapshots of an organization are lexical"
+                )),
                 (Some(org), Some(name)) => {
                     cmd_index_org_ref(&store, &org, RefCmd { path, repo, name, remove, threads, embed: None }, out)
                 }
-                (Some(org), None) => cmd_index_org(&store, &org, path, repo, cli.json, cli.pretty, threads),
+                (Some(org), None) => {
+                    cmd_index_org(&store, &org, IndexCmd { path, repo, threads, embed: None }, arg, out)
+                }
                 (None, ref_name) => {
                     let cmd = IndexCmd { path, repo, threads, embed: None };
                     cmd_index_local(&store, cmd, ref_name.map(|name| (name, remove)), arg, out)
@@ -376,6 +390,7 @@ fn main() -> ExitCode {
         }
         Command::Embed(args) => embed::run(&store, &args, cli.pretty),
         Command::Models { command } => models::run(&store, &command, cli.json, cli.pretty),
+        Command::Vectors { command } => vectors::run(&store, &command, cli.json, cli.pretty),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -452,6 +467,18 @@ struct IndexCmd {
 }
 
 /// The `--embed` / `--no-embed` flags of `rueca index`.
+/// Resolves the model catalogue with this store's weights cache and makes
+/// it the process's (RFC 0007 §18.5), so a custom model pulled into
+/// `<store>/models` is found. A catalogue that does not resolve is not an
+/// error here: only a command that needs a model reports it, with the
+/// variable's name (`rueca_embed::catalogue`).
+fn install_catalogue(store: &Path) {
+    let cache = rueca_embed::ModelCache::for_store(store);
+    if let Ok(c) = rueca_embed::Catalogue::resolve(&|k| std::env::var(k).ok(), Some(cache.root())) {
+        rueca_embed::registry::install(c);
+    }
+}
+
 fn embed_arg(flag: Option<&str>, no_embed: bool) -> rueca_embed::EmbedArg<'_> {
     match (flag, no_embed) {
         (_, true) => rueca_embed::EmbedArg::Off,
@@ -470,17 +497,28 @@ fn embed_arg(flag: Option<&str>, no_embed: bool) -> rueca_embed::EmbedArg<'_> {
 /// core but one, at a lower priority, unless `RUECA_EMBED_THREADS`,
 /// `RUECA_EMBED_RESERVE_CORES`, `RUECA_EMBED_NICE`, `RUECA_EMBED_BACKEND`
 /// or their `[retrieval]` keys say otherwise.
+///
+/// The model is a catalogue entry (RFC 0007 §18.5): a preset, or the
+/// deployer's own file (`RUECA_EMBED_MODEL`, in place of
+/// `RUECA_EMBED_PRESET`; `RUECA_MODELS_FILE` entries by name). Everything
+/// is checked here, before anything is published: an unknown preset or one
+/// that is not an embedder, a custom model that cannot be used, a backend
+/// the build lacks, a value out of range.
 fn embed_config(store: &Path, arg: rueca_embed::EmbedArg<'_>) -> anyhow::Result<Option<rueca_index::EmbedConfig>> {
     let file = rueca_embed::RetrievalConfig::load(store)?;
     let env = |k: &str| std::env::var(k).ok();
-    let preset = file.index_preset(
-        arg,
-        env(rueca_embed::config::EMBED_ENV).as_deref(),
-        env(rueca_embed::config::EMBED_PRESET_ENV).as_deref(),
-    );
+    let embed_env = env(rueca_embed::config::EMBED_ENV);
+    if file.index_preset(arg, embed_env.as_deref(), None).is_none() {
+        return Ok(None);
+    }
+    let catalogue = rueca_embed::catalogue()?;
+    let env_preset = rueca_embed::registry::env_preset()?;
+    let preset = file.index_preset(arg, embed_env.as_deref(), env_preset.as_deref());
     let Some(preset) = preset else { return Ok(None) };
+    catalogue.embedder(&preset)?;
     use rueca_embed::budget::{Context, Cores, Settings};
-    let budget = Settings::resolve(&file, &env)?.bulk(Context::Index, Cores::detect(), None);
+    let settings = Settings::resolve(&file, &env)?;
+    let budget = settings.bulk(Context::Index, Cores::detect(), None);
     if budget.oversubscribed {
         eprintln!(
             "rueca: warning: {} embedding threads on {} usable cores ({})",
@@ -495,6 +533,8 @@ fn embed_config(store: &Path, arg: rueca_embed::EmbedArg<'_>) -> anyhow::Result<
         threads: Some(budget.threads),
         cpu: budget.cpu,
         nice: budget.nice,
+        require_gpu: budget.require_gpu,
+        switch_coverage: settings.switch_coverage(),
         ..rueca_index::EmbedConfig::default()
     }))
 }
@@ -506,6 +546,20 @@ fn cmd_index(store: &Path, cmd: IndexCmd, out: Output) -> anyhow::Result<()> {
     let root = std::fs::canonicalize(&path).map_err(|e| anyhow::anyhow!("cannot open `{}`: {e}", path.display()))?;
     if !root.is_dir() {
         anyhow::bail!("`{}` is not a directory", root.display());
+    }
+    let mut embed = embed;
+    if let Some(cfg) = embed.as_mut() {
+        // A member of an organization does not switch model on its own
+        // (RFC 0007 §18.5): its vectors are embedded and held back.
+        use rueca_index::EmbedderLoader as _;
+        let target = rueca_index::PresetLoader { store: store.to_path_buf() }.describe(cfg)?;
+        if let Some(why) = rueca_index::org::held_by_org(store, &root, &target.embed_key.to_string())? {
+            cfg.flip = rueca_index::Flip::Hold;
+            eprintln!(
+                "rueca: note: {why}; the new vectors are embedded and not published. \
+                 `rueca index --org FILE --embed` switches the organization's members together"
+            );
+        }
     }
     let opts = rueca_index::IndexOptions {
         root,
@@ -579,9 +633,21 @@ fn print_index_details(report: &rueca_index::IndexReport) {
             v.embed_ms,
             v.publications,
             if v.publications == 1 { "" } else { "s" },
-            // Queries stayed hybrid while the rest was embedded (RFC 0007 §18.4).
-            if v.kept > 0 { format!(" (the first kept {} vectors)", v.kept) } else { String::new() }
+            // Queries stayed hybrid while the rest was embedded (RFC 0007
+            // §18.4), on the previous model during a switch (§18.5).
+            match (&v.serving, v.kept) {
+                (Some(old), kept) if kept > 0 => format!(" (the first kept {kept} vectors of `{old}`)"),
+                (None, kept) if kept > 0 => format!(" (the first kept {kept} vectors)"),
+                _ => String::new(),
+            }
         );
+        if v.held {
+            println!("              not published yet: the organization's members switch model together");
+        } else if let Some(old) = &v.serving {
+            println!(
+                "              switched from `{old}`; `rueca vectors gc` frees its vectors once nothing uses them"
+            );
+        }
     }
 }
 
@@ -713,12 +779,12 @@ fn org_arg(arg: &str) -> anyhow::Result<(String, Option<rueca_index::org::OrgCon
 fn cmd_index_org(
     store: &Path,
     org: &str,
-    path: Option<PathBuf>,
-    repo: Option<String>,
-    json: bool,
-    pretty: bool,
-    threads: Option<usize>,
+    cmd: IndexCmd,
+    arg: rueca_embed::EmbedArg<'_>,
+    out: Output,
 ) -> anyhow::Result<()> {
+    let IndexCmd { path, repo, threads, .. } = cmd;
+    let (json, pretty) = (out.json, out.pretty);
     if repo.is_some() {
         anyhow::bail!("`--repo` cannot be combined with `--org`; set `id` on the `[[repo]]` in the organization file");
     }
@@ -726,13 +792,22 @@ fn cmd_index_org(
     let Some(config) = config else {
         anyhow::bail!("`rueca index --org` needs the organization file (`rueca-org.toml`), not a name");
     };
+    // Members switch model together (RFC 0007 §18.5): each is embedded
+    // first, all are republished afterwards.
+    let mut embed = embed_config(store, arg)?;
+    let ui = embed.as_mut().map(progress::attach);
     let report = rueca_index::org::index_org(&rueca_index::org::OrgIndexOptions {
         config,
         store: store.to_path_buf(),
         budget: rueca_extract::Budget::default(),
         threads,
         only: path,
-    })?;
+        embed,
+    });
+    if let Some(ui) = &ui {
+        ui.finish();
+    }
+    let report = report?;
     if json {
         println!("{}", render(&serde_json::to_value(&report)?, pretty));
         return Ok(());
@@ -765,6 +840,21 @@ fn cmd_index_org(
     for e in &report.ref_errors {
         println!("  ref not indexed: {e}");
     }
+    for r in report.indexed.iter().filter(|r| r.vectors.is_some()) {
+        let v = r.vectors.as_ref().expect("filtered");
+        println!(
+            "  vectors of {}: {} symbols ({}), {} cached, {} embedded{}",
+            r.segment.snapshot.repo,
+            v.units,
+            v.preset,
+            v.cached,
+            v.embedded,
+            if v.held { ", not published" } else { "" }
+        );
+    }
+    for h in &report.held {
+        println!("  vectors held back: {h}; index every member with --embed to switch them together");
+    }
     print_org_update(&report.update);
     Ok(())
 }
@@ -785,6 +875,7 @@ fn cmd_index_org_ref(store: &Path, org: &str, cmd: RefCmd, out: Output) -> anyho
         budget: rueca_extract::Budget::default(),
         threads: cmd.threads,
         only: Some(cmd.path.unwrap_or_else(|| PathBuf::from("."))),
+        embed: None,
     };
     let report = rueca_index::org::index_org_ref(&opts, &cmd.name, cmd.remove)?;
     if out.json {
@@ -1142,6 +1233,7 @@ fn contract_key(consumer: &rueca_segment::Segment, node: u32, e: &rueca_segment:
 /// detached, `worktree` outside git); `ref_snapshot` marks a ref exported
 /// under the store (`index --ref`).
 fn root_row(st: &Store, e: &CatalogEntry, now: u64) -> Value {
+    let mut served: Option<(u64, u64)> = None;
     let mut row = json!({
         "root": e.root,
         "repo": e.repo,
@@ -1170,6 +1262,8 @@ fn root_row(st: &Store, e: &CatalogEntry, now: u64) -> Value {
                     "dims": v.dims,
                     "rows": v.rows,
                 });
+                // Coverage of the model that answers, for the switch cell.
+                served = seg.vectors().ok().flatten().map(|x| (x.len() as u64, x.units() as u64));
             }
         }
         Err(err) => row["error"] = json!(err.to_string()),
@@ -1182,7 +1276,7 @@ fn root_row(st: &Store, e: &CatalogEntry, now: u64) -> Value {
         if row.get("vectors").is_none() {
             row["vectors"] = json!({ "preset": p.preset });
         }
-        row["vectors"]["status"] = json!(progress::status_cell(&p));
+        row["vectors"]["status"] = json!(progress::status_cell(&p, served));
         row["vectors"]["embedding"] = progress::status_json(&p);
     }
     row

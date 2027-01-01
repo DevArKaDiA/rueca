@@ -7,8 +7,11 @@
 //! on request (`rueca models pull`) and checks them against this table.
 //!
 //! The table holds the Qwen3-Embedding family (RFC 0007 §3.1; the default is
-//! the owner's decision recorded in `docs/decisions.md`). Another model is
-//! one more [`Preset`] entry: weights file, pooling, query style and widths.
+//! the owner's decision recorded in `docs/decisions.md`) and the encoder
+//! presets of RFC 0007 §18.5, which enter as `measured` options and are
+//! never the default. Another model is one more [`Preset`] entry: weights
+//! file, pooling, query style and widths. A deployer's own model is not in
+//! this table: [`crate::registry`] adds it from the environment.
 
 use serde::Serialize;
 
@@ -58,6 +61,54 @@ impl PresetStatus {
     }
 }
 
+/// What a catalogue entry does (RFC 0007 §18.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Turns texts into vectors.
+    Embedder,
+    /// Scores (query, document) pairs. No reranker runs yet: an entry of
+    /// this role can be declared, and choosing it as the embedder is an
+    /// error.
+    Reranker,
+}
+
+impl Role {
+    /// The manifest spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Embedder => "embedder",
+            Self::Reranker => "reranker",
+        }
+    }
+}
+
+/// How much the project knows about an entry's quality (RFC 0007 §18.5).
+/// A tier is information, never a gate: only [`Tier::Default`] has floors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier {
+    /// The default preset, gated by RFC 0007 §11.2.
+    Default,
+    /// Bench rows are published (`docs/decisions.md`).
+    Measured,
+    /// No published rows: a custom entry, or a preset nobody measured.
+    Unmeasured,
+}
+
+impl Tier {
+    /// The manifest spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Measured => "measured",
+            Self::Unmeasured => "unmeasured",
+        }
+    }
+}
+
 /// How token states become one vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -80,10 +131,22 @@ impl Pooling {
             Self::Mean => "mean",
         }
     }
+
+    /// Parses `last`, `cls` or `mean` (case-insensitive).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Pooling> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "last" => Some(Self::Last),
+            "cls" => Some(Self::Cls),
+            "mean" => Some(Self::Mean),
+            _ => None,
+        }
+    }
 }
 
-/// How a query is turned into model input. Documents are embedded as they
-/// are (no prefix) for every preset in this manifest.
+/// How a query is turned into model input. Documents get
+/// [`Preset::document_prefix`], which is empty for every preset in this
+/// manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "style", rename_all = "snake_case")]
 pub enum QueryStyle {
@@ -110,8 +173,11 @@ pub struct WeightsFile {
     pub url: &'static str,
     /// Lower-case hex sha256 of the file.
     pub sha256: &'static str,
-    /// Size in bytes.
+    /// Size in bytes; 0 when a custom entry does not declare it.
     pub bytes: u64,
+    /// A custom model used in place (RFC 0007 §18.5): the file's path. It
+    /// is never copied into the cache nor downloaded.
+    pub local: Option<&'static str>,
 }
 
 /// One manifest entry.
@@ -125,6 +191,15 @@ pub struct Preset {
     pub revision: &'static str,
     /// Model license (SPDX).
     pub license: &'static str,
+    /// Embedder or reranker.
+    pub role: Role,
+    /// What the project measured of it.
+    pub tier: Tier,
+    /// CPU tokens per second measured on the reference machine
+    /// (`docs/decisions.md`, 2026-12-31: an Apple M4 Pro, 9 threads,
+    /// `rueca embed --bench --cpu`); `None` when not measured. A rough
+    /// guide to the cost of a cold index, not a promise.
+    pub cpu_tokens_per_s: Option<u32>,
     /// Availability.
     pub status: PresetStatus,
     /// Weights quantization (`Q8_0`, `F16`, `Q4_K_M`).
@@ -139,7 +214,8 @@ pub struct Preset {
     pub pooling: Pooling,
     /// Query formatting.
     pub query: QueryStyle,
-    /// Prefix of every document (empty for every preset today).
+    /// Prefix of every document (empty for every built-in preset), keyed
+    /// in the embed key.
     pub document_prefix: &'static str,
     /// The weights file.
     pub weights: WeightsFile,
@@ -195,6 +271,7 @@ const fn qwen(
     name: &'static str,
     size: Qwen,
     quantization: &'static str,
+    (tier, cpu_tokens_per_s): (Tier, Option<u32>),
     weights: WeightsFile,
     note: &'static str,
 ) -> Preset {
@@ -208,6 +285,9 @@ const fn qwen(
         model,
         revision,
         license: "Apache-2.0",
+        role: Role::Embedder,
+        tier,
+        cpu_tokens_per_s,
         status: PresetStatus::Available,
         quantization,
         dims,
@@ -228,6 +308,110 @@ enum Qwen {
     B8,
 }
 
+/// An encoder model (BERT family) the manifest has presets of.
+#[derive(Clone, Copy)]
+struct Encoder {
+    model: &'static str,
+    revision: &'static str,
+    license: &'static str,
+    dims: usize,
+    context: usize,
+    pooling: Pooling,
+    query: QueryStyle,
+}
+
+/// The query prefix of CodeRankEmbed (its model card); documents get none.
+pub const CODERANK_QUERY_PREFIX: &str = "Represent this query for searching relevant code: ";
+
+/// `nomic-ai/CodeRankEmbed`: NomicBERT, 137M parameters, trained for code
+/// retrieval.
+const CODERANK: Encoder = Encoder {
+    model: "nomic-ai/CodeRankEmbed",
+    revision: "3c4b60807d71f79b43f3c4363786d9493691f8b1",
+    license: "MIT",
+    dims: 768,
+    context: 8192,
+    pooling: Pooling::Cls,
+    query: QueryStyle::Prefix { prefix: CODERANK_QUERY_PREFIX },
+};
+
+/// `ibm-granite/granite-embedding-small-english-r2`: ModernBERT, 47M
+/// parameters, general English retrieval with code in its training mix.
+const GRANITE_SMALL: Encoder = Encoder {
+    model: "ibm-granite/granite-embedding-small-english-r2",
+    revision: "2ab6fa8ea2d674564defd37171ae19079b864b33",
+    license: "Apache-2.0",
+    dims: 384,
+    context: 8192,
+    pooling: Pooling::Cls,
+    query: QueryStyle::Prefix { prefix: "" },
+};
+
+/// `sentence-transformers/all-MiniLM-L6-v2`: BERT, 22M parameters, the
+/// fastest entry; 512 positions (its card cuts at 256).
+const MINILM_L6: Encoder = Encoder {
+    model: "sentence-transformers/all-MiniLM-L6-v2",
+    revision: "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+    license: "Apache-2.0",
+    dims: 384,
+    context: 512,
+    pooling: Pooling::Mean,
+    query: QueryStyle::Prefix { prefix: "" },
+};
+
+/// `jinaai/jina-embeddings-v2-base-code`: JinaBERT, 161M parameters, 30
+/// programming languages, mean pooling, no prefix.
+const JINA_V2_CODE: Encoder = Encoder {
+    model: "jinaai/jina-embeddings-v2-base-code",
+    revision: "516f4baf13dec4ddddda8631e019b5737c8bc250",
+    license: "Apache-2.0",
+    dims: 768,
+    context: 8192,
+    pooling: Pooling::Mean,
+    query: QueryStyle::Prefix { prefix: "" },
+};
+
+/// An encoder preset. Its width is fixed (no Matryoshka training).
+const fn encoder(
+    name: &'static str,
+    upstream: Encoder,
+    quantization: &'static str,
+    (status, cpu_tokens_per_s): (PresetStatus, Option<u32>),
+    weights: WeightsFile,
+    note: &'static str,
+) -> Preset {
+    Preset {
+        name,
+        model: upstream.model,
+        revision: upstream.revision,
+        license: upstream.license,
+        role: Role::Embedder,
+        tier: Tier::Measured,
+        cpu_tokens_per_s,
+        status,
+        quantization,
+        dims: upstream.dims,
+        min_dims: upstream.dims,
+        context: upstream.context,
+        pooling: upstream.pooling,
+        query: upstream.query,
+        document_prefix: "",
+        weights,
+        note,
+    }
+}
+
+/// Where a Rueca conversion will be published. Until it is, the preset is
+/// `unavailable` and `rueca models import` registers a local conversion.
+macro_rules! conversion_url {
+    ($tag:literal, $file:literal) => {
+        concat!("https://github.com/DevArKaDiA/rueca-models/releases/download/", $tag, "/", $file)
+    };
+}
+
+const CONVERSION_NOTE: &str = "Rueca conversion (convert_hf_to_gguf.py at llama.cpp d81235049384), not published yet: \
+     convert locally (docs/how-it-works.md, Embeddings) and register the file with `rueca models import`";
+
 /// The default preset: the owner's decision (RFC 0007 §3.3, `docs/decisions.md`).
 pub const DEFAULT_PRESET: &str = "qwen3-0.6b-q8";
 
@@ -237,11 +421,13 @@ pub static PRESETS: &[Preset] = &[
         "qwen3-0.6b-q8",
         Qwen::B06,
         "Q8_0",
+        (Tier::Default, Some(1_450)),
         WeightsFile {
             file_name: "Qwen3-Embedding-0.6B-Q8_0.gguf",
             url: qwen_url!(B06, "Qwen3-Embedding-0.6B-Q8_0.gguf"),
             sha256: "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439",
             bytes: 639_150_592,
+            local: None,
         },
         "default (docs/decisions.md); official Q8_0",
     ),
@@ -249,11 +435,13 @@ pub static PRESETS: &[Preset] = &[
         "qwen3-0.6b-f16",
         Qwen::B06,
         "F16",
+        (Tier::Unmeasured, None),
         WeightsFile {
             file_name: "Qwen3-Embedding-0.6B-f16.gguf",
             url: qwen_url!(B06, "Qwen3-Embedding-0.6B-f16.gguf"),
             sha256: "421a27e58d165478cc7acb984a688c2aa41404968b0203e7cd743ece44c54340",
             bytes: 1_197_629_632,
+            local: None,
         },
         "reference for rank overlap; official f16",
     ),
@@ -261,59 +449,155 @@ pub static PRESETS: &[Preset] = &[
         "qwen3-4b-q4",
         Qwen::B4,
         "Q4_K_M",
+        (Tier::Unmeasured, None),
         WeightsFile {
             file_name: "Qwen3-Embedding-4B-Q4_K_M.gguf",
             url: qwen_url!(B4, "Qwen3-Embedding-4B-Q4_K_M.gguf"),
             sha256: "2b0cf8f17b4c723c27303015383c27ec4bf2d8314bb677d05e920dd70bb0f16b",
             bytes: 2_496_703_776,
+            local: None,
         },
-        "official Q4_K_M; GPU",
+        "official Q4_K_M; slow on a CPU, an accelerator is advised",
     ),
     qwen(
         "qwen3-4b-q8",
         Qwen::B4,
         "Q8_0",
+        (Tier::Unmeasured, None),
         WeightsFile {
             file_name: "Qwen3-Embedding-4B-Q8_0.gguf",
             url: qwen_url!(B4, "Qwen3-Embedding-4B-Q8_0.gguf"),
             sha256: "b60ae5ce2dd6a0b77f82cadf21def1f310a3e10cde380ad0081b07a9d416949d",
             bytes: 4_279_660_224,
+            local: None,
         },
-        "official Q8_0; GPU",
+        "official Q8_0; slow on a CPU, an accelerator is advised",
     ),
     qwen(
         "qwen3-8b-q4",
         Qwen::B8,
         "Q4_K_M",
+        (Tier::Unmeasured, None),
         WeightsFile {
             file_name: "Qwen3-Embedding-8B-Q4_K_M.gguf",
             url: qwen_url!(B8, "Qwen3-Embedding-8B-Q4_K_M.gguf"),
             sha256: "3fcd3febec8b3fd64435204db75bf0dd73b91e8d0661e0331acfe7e7c3120b85",
             bytes: 4_676_804_928,
+            local: None,
         },
-        "official Q4_K_M; GPU, service mode",
+        "official Q4_K_M; slow on a CPU, an accelerator is advised",
     ),
     qwen(
         "qwen3-8b-q8",
         Qwen::B8,
         "Q8_0",
+        (Tier::Unmeasured, None),
         WeightsFile {
             file_name: "Qwen3-Embedding-8B-Q8_0.gguf",
             url: qwen_url!(B8, "Qwen3-Embedding-8B-Q8_0.gguf"),
             sha256: "d20ddc71e8a5c4344f2343481e242233a997dc5eaff442427a945836c97b4deb",
             bytes: 8_047_105_824,
+            local: None,
         },
-        "official Q8_0; GPU, service mode",
+        "official Q8_0; slow on a CPU, an accelerator is advised",
+    ),
+    encoder(
+        "coderank-137m",
+        CODERANK,
+        "F16",
+        (PresetStatus::Unavailable, Some(5_838)),
+        WeightsFile {
+            file_name: "CodeRankEmbed-F16.gguf",
+            url: conversion_url!("coderankembed-f16-v1", "CodeRankEmbed-F16.gguf"),
+            sha256: "8017b5bca09c111b5264cd686274b361aa54213a10cdf307eced3a3a0940444c",
+            bytes: 274_181_632,
+            local: None,
+        },
+        CONVERSION_NOTE,
+    ),
+    encoder(
+        "coderank-137m-q8",
+        CODERANK,
+        "Q8_0",
+        (PresetStatus::Unavailable, Some(8_456)),
+        WeightsFile {
+            file_name: "CodeRankEmbed-Q8_0.gguf",
+            url: conversion_url!("coderankembed-q8_0-v1", "CodeRankEmbed-Q8_0.gguf"),
+            sha256: "829cc983d0c54aec5705ee6a3cdf12f6f87db145300d88ec2145bc235d94be9a",
+            bytes: 146_033_152,
+            local: None,
+        },
+        CONVERSION_NOTE,
+    ),
+    encoder(
+        "granite-small-47m",
+        GRANITE_SMALL,
+        "F16",
+        (PresetStatus::Unavailable, Some(15_964)),
+        WeightsFile {
+            file_name: "granite-embedding-small-english-r2-F16.gguf",
+            url: conversion_url!(
+                "granite-embedding-small-english-r2-f16-v1",
+                "granite-embedding-small-english-r2-F16.gguf"
+            ),
+            sha256: "1b258a4a54d7dfacefae85277220b5704402364550037b8b318a050d4168b2b5",
+            bytes: 97_119_808,
+            local: None,
+        },
+        CONVERSION_NOTE,
+    ),
+    encoder(
+        "minilm-l6-22m",
+        MINILM_L6,
+        "F16",
+        (PresetStatus::Unavailable, Some(34_657)),
+        WeightsFile {
+            file_name: "all-MiniLM-L6-v2-F16.gguf",
+            url: conversion_url!("all-minilm-l6-v2-f16-v1", "all-MiniLM-L6-v2-F16.gguf"),
+            sha256: "eead83d0c33bb7bd48988ba924046f501413723e0877077212c4edf86a12e26d",
+            bytes: 46_226_848,
+            local: None,
+        },
+        CONVERSION_NOTE,
+    ),
+    encoder(
+        "jina-v2-base-code-161m",
+        JINA_V2_CODE,
+        "Q8_0",
+        (PresetStatus::Available, Some(7_901)),
+        WeightsFile {
+            file_name: "jina-embeddings-v2-base-code-q8_0.gguf",
+            url: "https://huggingface.co/ggml-org/jina-embeddings-v2-base-code-Q8_0-GGUF/resolve/05e79e9a6c8b99491e92ebb28d753268f8601e3c/jina-embeddings-v2-base-code-q8_0.gguf",
+            sha256: "3bd1722f09350209aa3ada93df55882666c58194bfbbbe81c30545d731cb4e7a",
+            bytes: 172_869_280,
+            local: None,
+        },
+        "Q8_0 published by ggml-org (the llama.cpp organization)",
     ),
 ];
 
-/// Finds a preset by name.
+/// Finds a preset by name: a built-in one, or a custom model of the
+/// process's catalogue ([`crate::registry::catalogue`]).
 ///
 /// # Errors
 ///
-/// [`Error::UnknownPreset`] when no preset has that name.
+/// [`Error::UnknownPreset`] when no entry has that name, or what made the
+/// custom entries unusable (`RUECA_EMBED_MODEL`, `RUECA_MODELS_FILE`).
 pub fn preset(name: &str) -> Result<&'static Preset> {
-    PRESETS.iter().find(|p| p.name == name).ok_or_else(|| Error::UnknownPreset(name.to_string()))
+    crate::registry::catalogue()?.get(name)
+}
+
+/// Finds a built-in preset by name.
+///
+/// # Errors
+///
+/// [`Error::UnknownPreset`].
+pub fn builtin(name: &str) -> Result<&'static Preset> {
+    PRESETS.iter().find(|p| p.name == name).ok_or_else(|| Error::UnknownPreset {
+        name: name.to_string(),
+        known: PRESETS.iter().map(|p| p.name).collect::<Vec<_>>().join(", "),
+        hint: String::new(),
+    })
 }
 
 #[cfg(test)]
@@ -335,7 +619,11 @@ mod tests {
             assert!(w.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{}", p.name);
             assert!(w.bytes > 0, "{}", p.name);
             assert!(w.url.starts_with("https://") && w.url.ends_with(w.file_name), "{}", p.name);
-            assert!(w.url.contains(p.revision), "{}: the URL pins the revision", p.name);
+            if p.model.starts_with("Qwen/") {
+                assert!(w.url.contains(p.revision), "{}: the URL pins the revision", p.name);
+            }
+            assert!(w.local.is_none() && p.role == Role::Embedder, "{}", p.name);
+            assert_eq!(p.tier == Tier::Default, p.name == DEFAULT_PRESET, "{}", p.name);
             assert!(files.insert(w.sha256), "duplicate file in {}", p.name);
             assert_eq!(p.status == PresetStatus::Available, p.pullable().is_ok(), "{}", p.name);
         }

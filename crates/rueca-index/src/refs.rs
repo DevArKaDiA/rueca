@@ -661,7 +661,8 @@ pub fn index_ref_with_embedder(
     check_owner(existing.as_ref(), &owner, &dest)?;
     let base = ReportBase { resolved, repo: owner.repo.clone(), dest, resolve_ms, started };
     let current = existing.as_ref().and_then(|e| current_report(&store, e, &base.resolved, &base.dest));
-    match current.filter(|_| opts.embed.is_none() || existing.as_ref().is_some_and(|e| has_vectors(&store, e))) {
+    let up_to_date = |e: &CatalogEntry| opts.embed.as_ref().is_none_or(|cfg| has_vectors(&store, e, cfg, loader));
+    match current.filter(|_| existing.as_ref().is_some_and(up_to_date)) {
         Some(index) => {
             info!(repo = %base.repo, r#ref = %base.resolved.name, commit = %base.resolved.commit, "ref snapshot unchanged");
             Ok(base.finish(index, ExportReport::default(), 0, true))
@@ -725,9 +726,14 @@ impl ReportBase {
     }
 }
 
-/// Whether the snapshot of `e` carries vectors (no checksum work).
-fn has_vectors(store: &Store, e: &CatalogEntry) -> bool {
-    store.open_segment(&e.segment_id).is_ok_and(|s| s.vectors_meta().is_some())
+/// Whether the snapshot of `e` carries every vector of the model `cfg`
+/// names: vectors of another model (a switch, RFC 0007 §18.5) or a partly
+/// covered snapshot (an embed that stopped) are indexed again.
+fn has_vectors(store: &Store, e: &CatalogEntry, cfg: &crate::EmbedConfig, loader: &dyn crate::EmbedderLoader) -> bool {
+    let Ok(seg) = store.open_segment(&e.segment_id) else { return false };
+    let (Some(meta), Ok(target)) = (seg.vectors_meta(), loader.describe(cfg)) else { return false };
+    meta.embed_key == target.embed_key.to_string()
+        && seg.vectors().ok().flatten().is_some_and(|v| v.missing().is_empty())
 }
 
 /// Exports the ref, records its owner and indexes it.

@@ -23,6 +23,10 @@
 //!   share of the symbols has a vector, and `retrieval.eta_s` when the rest
 //!   arrives, from the store's progress records
 //!   (`rueca_segment::progress`).
+//! - **A model switch** (§18.5): while another model is being embedded,
+//!   the snapshot keeps the vectors of the one it served, so the answer is
+//!   hybrid with that model; `retrieval.switch` names the model on its way,
+//!   its coverage and its ETA.
 //! - **The query embedder** runs on the CPU with its own small thread
 //!   count (`rueca_embed::budget`, §18.3), whatever embedded the
 //!   documents: keys exclude the backend.
@@ -74,12 +78,36 @@ pub struct FusionParams {
     pub n: usize,
     /// Normalization.
     pub norm: Norm,
+    /// A measurement knob, `RUECA_VECTOR_MASK` (RFC 0007 §18.8): answer as
+    /// if only this share of each snapshot's vectors existed. The others
+    /// are treated exactly as symbols still being embedded: out of the
+    /// dense list and scored by the lexical-only rule. Which ones is
+    /// decided by their vector key (`masked`), the order a cold embed
+    /// fills them in, so a mask of 0.5 is what a snapshot published at
+    /// 50% coverage answers. `None` (unset): every vector is used.
+    pub mask: Option<f64>,
 }
 
 impl Default for FusionParams {
     fn default() -> Self {
-        FusionParams { alpha: 0.5, n: 100, norm: Norm::MinMax }
+        FusionParams { alpha: 0.5, n: 100, norm: Norm::MinMax, mask: None }
     }
+}
+
+/// Whether [`FusionParams::mask`] = `coverage` hides the vector of `key`:
+/// the key's first 8 bytes, as a fraction of their range, are at or above
+/// it. Keys are BLAKE3 digests, so this hides a uniform share; and a cold
+/// embed runs in key order, so it is the share such a run has not reached.
+#[must_use]
+pub fn masked(key: &[u8; 32], coverage: f64) -> bool {
+    let head = u64::from_be_bytes([key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7]]);
+    head as f64 / (u64::MAX as f64 + 1.0) >= coverage
+}
+
+/// [`masked`] for the vector of `node` in `v`; a node without a vector is
+/// not hidden (it is already missing).
+fn hidden(v: &Vectors, node: NodeId, mask: Option<f64>) -> bool {
+    mask.is_some_and(|m| v.row_of(node).is_some_and(|row| masked(&v.key(row), m)))
 }
 
 impl FusionParams {
@@ -91,7 +119,9 @@ impl FusionParams {
         let alpha = env("RUECA_FUSION_ALPHA").and_then(|v| v.parse().ok()).or(config.alpha);
         let n = env("RUECA_FUSION_N").and_then(|v| v.parse().ok()).or(config.fusion_n);
         let norm = env("RUECA_FUSION_NORM").or_else(|| config.normalization.clone());
+        let mask = env("RUECA_VECTOR_MASK").and_then(|v| v.parse::<f64>().ok());
         FusionParams {
+            mask: mask.filter(|m| (0.0..1.0).contains(m)),
             alpha: alpha.filter(|a: &f32| (0.0..=1.0).contains(a)).unwrap_or(d.alpha),
             n: n.filter(|n: &usize| *n > 0).unwrap_or(d.n),
             norm: match norm.as_deref() {
@@ -171,6 +201,21 @@ pub(crate) struct Retrieval {
     pub coverage: Option<f64>,
     /// Seconds until coverage is complete, from a local progress record.
     pub eta_s: Option<u64>,
+    /// The model being embedded to replace the one that answered.
+    pub switch: Option<Switch>,
+}
+
+/// A model switch in progress (RFC 0007 §18.5): the answer used the model
+/// the snapshots still serve; this one replaces it when it is complete.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Switch {
+    /// Preset being embedded.
+    pub model: String,
+    /// Its vectors ÷ the symbols that can have one, over the snapshots
+    /// that are switching.
+    pub coverage: f64,
+    /// Seconds until it is complete.
+    pub eta_s: Option<u64>,
 }
 
 /// Symbols with a vector and symbols that can have one, summed over
@@ -229,6 +274,15 @@ impl Retrieval {
         }
         if let Some(eta) = self.eta_s {
             m.insert("eta_s".into(), json!(eta));
+        }
+        if let Some(s) = &self.switch {
+            let mut sw = serde_json::Map::new();
+            sw.insert("model".into(), json!(s.model));
+            sw.insert("coverage".into(), json!(s.coverage));
+            if let Some(eta) = s.eta_s {
+                sw.insert("eta_s".into(), json!(eta));
+            }
+            m.insert("switch".into(), Value::Object(sw));
         }
         if !self.warnings.is_empty() {
             m.insert("warnings".into(), json!(self.warnings));
@@ -413,6 +467,17 @@ impl Engine {
         let model = Some(format!("{}:{}", meta.preset, short(&meta.model_key)));
         let mut r = Retrieval { mode: "hybrid", model, alpha: None, lexical, warnings, ..Retrieval::default() };
         self.coverage(sel, &vectors).apply(&mut r);
+        if let Some(m) = self.fusion.mask {
+            // The measurement knob: report the coverage it leaves.
+            let mut c = Coverage::default();
+            for v in vectors.iter().flatten() {
+                let kept = (0..v.len()).filter(|&row| !masked(&v.key(row), m)).count();
+                c.add(kept as u64, v.units() as u64);
+            }
+            r.coverage = c.ratio();
+            r.eta_s = None;
+        }
+        r.switch = self.switch(sel, &vectors);
         Ok(Setup::Dense(Box::new(Dense { vectors, queries, meta }), r))
     }
 
@@ -432,11 +497,38 @@ impl Engine {
                 (None, None) => {}
             }
             let partial = vectors.is_none_or(|v| !v.missing().is_empty());
-            if let Some(p) = record.filter(|_| partial) {
+            // During a model switch the ETA is the other model's
+            // (`retrieval.switch`), not when these vectors are complete.
+            let switching = record.as_ref().is_some_and(|p| p.serving.is_some());
+            if let Some(p) = record.filter(|_| partial && !switching) {
                 c.eta(p.eta_now());
             }
         }
         c
+    }
+
+    /// The model switch the served snapshots are in, from the store's
+    /// progress records: a pass that is not done and names, as the model
+    /// its snapshot still serves, the one that answered.
+    fn switch(&self, sel: &Selection, served: &[Option<&Vectors>]) -> Option<Switch> {
+        let mut model: Option<String> = None;
+        let (mut done, mut total, mut eta) = (0_u64, 0_u64, None::<u64>);
+        for (view, vectors) in sel.views.iter().zip(served) {
+            let Some(v) = vectors else { continue };
+            let Some(p) = read_progress(&self.store_dir, &view.entry.root).filter(|p| p.state != EmbedState::Done)
+            else {
+                continue;
+            };
+            if p.serving.as_ref().is_none_or(|s| s.embed_key != v.meta().embed_key) {
+                continue;
+            }
+            done += p.units.cached + p.units.embedded;
+            total += p.units.total;
+            eta = eta.max(p.eta_now());
+            model.get_or_insert(p.preset);
+        }
+        let coverage = if total == 0 { 0.0 } else { crate::compact::sig3(done as f64 / total as f64).min(0.999) };
+        model.map(|model| Switch { model, coverage, eta_s: eta })
     }
 
     /// The process's embedder for `meta`'s embed key, loaded once (a
@@ -463,6 +555,7 @@ impl Engine {
         semantic: bool,
     ) -> anyhow::Result<Vec<Candidate>> {
         let views = &sel.views;
+        let mask = self.fusion.mask;
         let priors: Vec<Arc<[f32]>> = views.iter().map(|v| v.seg.priors()).collect();
         let blank = |view: usize, node: NodeId| Candidate {
             view,
@@ -472,7 +565,7 @@ impl Engine {
             in_dense: false,
             prior: priors[view].get(node as usize).copied().unwrap_or(1.0),
             route: ranked.boost[view],
-            lexical_only: dense.vectors[view].is_none_or(|v| v.is_missing(node)),
+            lexical_only: dense.vectors[view].is_none_or(|v| v.is_missing(node) || hidden(v, node, mask)),
         };
         let mut by_key: BTreeMap<(usize, NodeId), Candidate> = BTreeMap::new();
         if !semantic {
@@ -485,7 +578,7 @@ impl Engine {
             }
             self.deadline.check()?;
             let keep = v.seg.symbol_filter(base)?;
-            for (n, cos) in vecs.top_n(q, pool, keep) {
+            for (n, cos) in vecs.top_n(q, pool, |n| keep(n) && !hidden(vecs, n, mask)) {
                 let c = by_key.entry((vi, n)).or_insert_with(|| blank(vi, n));
                 c.cos = Some(cos);
                 c.in_dense = true;
@@ -533,7 +626,9 @@ fn with_bm25(mut c: Candidate, score: f64) -> Candidate {
 
 /// int8 cosines for the BM25 candidates outside the dense lists.
 fn int8_cosines(dense: &Dense<'_>, cands: &mut BTreeMap<(usize, NodeId), Candidate>) {
-    for c in cands.values_mut().filter(|c| c.cos.is_none()) {
+    // A lexical-only candidate (no vector, or one hidden by the mask) is
+    // scored without a cosine.
+    for c in cands.values_mut().filter(|c| c.cos.is_none() && !c.lexical_only) {
         if let (Some(v), Some(q)) = (dense.vectors[c.view], dense.queries[c.view].as_deref()) {
             c.cos = v.row_of(c.node).map(|row| v.score(row, q));
         }
@@ -574,6 +669,28 @@ fn active_model(all: &[Option<&Vectors>]) -> Option<VectorsMeta> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mask_hides_a_uniform_share_by_key() {
+        let key = |head: u64| {
+            let mut k = [0_u8; 32];
+            k[..8].copy_from_slice(&head.to_be_bytes());
+            k
+        };
+        assert!(!masked(&key(0), 0.5) && !masked(&key(u64::MAX / 4), 0.5));
+        assert!(masked(&key(u64::MAX / 4 * 3), 0.5) && masked(&key(u64::MAX), 0.99));
+        assert!(masked(&key(0), 0.0), "a mask of 0 hides everything");
+        // Over well-mixed keys the share kept is the mask, within sampling
+        // noise (splitmix64 stands in for the BLAKE3 digests).
+        let mix = |i: u64| {
+            let mut z = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let kept = (1..=10_000_u64).filter(|&i| !masked(&key(mix(i)), 0.75)).count();
+        assert!((7300..=7700).contains(&kept), "{kept}");
+    }
 
     fn c(view: usize, node: NodeId, bm25: Option<f32>, cos: Option<f32>) -> Candidate {
         Candidate { view, node, bm25, cos, in_dense: cos.is_some(), prior: 1.0, route: 1.0, lexical_only: false }
@@ -660,7 +777,10 @@ mod tests {
             && std::env::var_os("RUECA_FUSION_N").is_none()
             && std::env::var_os("RUECA_FUSION_NORM").is_none()
         {
-            assert_eq!(FusionParams::resolve(&cfg), FusionParams { alpha: 0.7, n: 50, norm: Norm::Theoretical });
+            assert_eq!(
+                FusionParams::resolve(&cfg),
+                FusionParams { alpha: 0.7, n: 50, norm: Norm::Theoretical, mask: None }
+            );
             let bad = RetrievalConfig { alpha: Some(3.0), fusion_n: Some(0), ..Default::default() };
             assert_eq!(FusionParams::resolve(&bad), FusionParams::default());
         }

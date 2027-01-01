@@ -27,11 +27,24 @@
 //!    up to date after every batch: symbols, tokens, a windowed rate and an
 //!    ETA ([`progress::RateEstimator`]).
 //!
+//! 6. **Switching models** (RFC 0007 §18.5). The *target* is the configured
+//!    model; the *serving* model is the one in the registered segment's
+//!    `vectors.meta`. When they differ, the first publication carries the
+//!    serving model's cached vectors for the symbols that still exist
+//!    (no work is spent on that model; new symbols are listed as missing),
+//!    the target's vectors accumulate in their own cache directory, and
+//!    the snapshot flips to the target once its coverage reaches
+//!    [`EmbedConfig::switch_coverage`] (1.0 by default: complete). A
+//!    segment has one `vectors.meta`, so it never mixes two models. With
+//!    [`Flip::Hold`] the pass embeds the target and leaves the flip to its
+//!    caller: an organization republishes its members together.
+//!
 //! The model is loaded only when something must be embedded: a re-index of
 //! an unchanged tree embeds nothing and never loads it. Vectors are cached
 //! at the model's full width in `f16`; the segment stores `dims`
 //! components (Matryoshka truncation, re-normalized) as int8.
 
+pub mod gc;
 pub mod progress;
 pub mod text;
 
@@ -43,9 +56,9 @@ use std::time::Instant;
 
 use anyhow::Context;
 use rayon::prelude::*;
-use rueca_embed::{EmbedInput, EmbedOptions, Embedder, ModelKey, ModelMeta, VectorEncoding, VectorKey};
+use rueca_embed::{EmbedInput, EmbedKey, EmbedOptions, Embedder, ModelKey, ModelMeta, VectorEncoding, VectorKey};
 use rueca_model::{EdgeKind, FileEntry, Label, Node, ResolvedGraph};
-use rueca_segment::progress::{EmbedProgress, EmbedState};
+use rueca_segment::progress::{EmbedProgress, EmbedState, Serving};
 use rueca_segment::vcache::{CacheIndex, VectorCache, vector_root};
 use rueca_segment::{VectorsMeta, VectorsWrite};
 use tracing::{info, warn};
@@ -82,9 +95,42 @@ pub struct EmbedConfig {
     /// undone.
     #[serde(default)]
     pub nice: i32,
+    /// A GPU backend was asked for by name: one that does not initialize
+    /// is an error, not a CPU run (RFC 0007 §18.2).
+    #[serde(default)]
+    pub require_gpu: bool,
+    /// Share of a snapshot's symbols the configured model must cover
+    /// before its vectors are published in place of nothing, or of another
+    /// model's (`RUECA_EMBED_SWITCH_COVERAGE`, RFC 0007 §18.5). 1.0, the
+    /// default, publishes them when they are complete. A snapshot that
+    /// already serves this model is not held back by it.
+    #[serde(default = "complete")]
+    pub switch_coverage: f64,
+    /// Who decides when the snapshot flips to this model.
+    #[serde(default)]
+    pub flip: Flip,
     /// Interruption and progress reporting; not part of the configuration.
     #[serde(skip)]
     pub hooks: EmbedHooks,
+}
+
+fn complete() -> f64 {
+    1.0
+}
+
+/// Who publishes the configured model's vectors of a snapshot that serves
+/// another model, or none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Flip {
+    /// The pass, once coverage reaches [`EmbedConfig::switch_coverage`].
+    #[default]
+    Auto,
+    /// The caller: the pass embeds into the cache and keeps publishing
+    /// what the snapshot served ([`VectorsReport::held`]). An organization
+    /// embeds every member this way, then republishes them all, so no
+    /// answer mixes two models (RFC 0007 §18.5, rule 7).
+    Hold,
 }
 
 /// What the caller of a vectors pass plugs into it. Two configurations
@@ -149,6 +195,9 @@ impl Default for EmbedConfig {
             cpu: false,
             required: true,
             nice: 0,
+            require_gpu: false,
+            switch_coverage: 1.0,
+            flip: Flip::Auto,
             hooks: EmbedHooks::default(),
         }
     }
@@ -165,6 +214,7 @@ impl EmbedConfig {
             batch_tokens: self.batch_tokens,
             threads: self.threads,
             cpu: self.cpu,
+            require_gpu: self.require_gpu,
             query_instruction: None,
             text_builder_version: TEXT_BUILDER_VERSION,
         }
@@ -200,21 +250,27 @@ pub struct PresetLoader {
     pub store: PathBuf,
 }
 
+impl PresetLoader {
+    /// The catalogue entry of `cfg`: a built-in preset or a custom model
+    /// declared by environment, which must be an embedder.
+    fn preset(cfg: &EmbedConfig) -> anyhow::Result<&'static rueca_embed::Preset> {
+        Ok(rueca_embed::catalogue()?.embedder(&cfg.preset)?)
+    }
+}
+
 impl EmbedderLoader for PresetLoader {
     fn describe(&self, cfg: &EmbedConfig) -> anyhow::Result<ModelMeta> {
-        Ok(rueca_embed::backend::describe(rueca_embed::preset(&cfg.preset)?, &cfg.options())?)
+        Ok(rueca_embed::backend::describe(Self::preset(cfg)?, &cfg.options())?)
     }
 
     fn check(&self, cfg: &EmbedConfig) -> anyhow::Result<()> {
-        let preset = rueca_embed::preset(&cfg.preset)?;
-        rueca_embed::ModelCache::for_store(&self.store).resolve(preset)?;
+        rueca_embed::ModelCache::for_store(&self.store).resolve(Self::preset(cfg)?)?;
         Ok(())
     }
 
     fn load(&self, cfg: &EmbedConfig) -> anyhow::Result<Box<dyn Embedder>> {
-        let preset = rueca_embed::preset(&cfg.preset)?;
         let cache = rueca_embed::ModelCache::for_store(&self.store);
-        Ok(rueca_embed::backend::load(&cache, preset, &cfg.options())?)
+        Ok(rueca_embed::backend::load(&cache, Self::preset(cfg)?, &cfg.options())?)
     }
 }
 
@@ -238,13 +294,24 @@ pub struct VectorsReport {
     /// Time spent embedding (model load included).
     pub embed_ms: u64,
     /// Segment publications: 1 when every vector was cached, else 2 (a
-    /// lexical or partly covered segment first, then every vector).
+    /// first segment, then every vector), or 3 when
+    /// [`EmbedConfig::switch_coverage`] below 1 published a partly covered
+    /// one in between.
     pub publications: u32,
-    /// Vectors the first of two publications carried: 0 when it was
-    /// lexical, the cached ones when the replaced snapshot had vectors of
-    /// this model (RFC 0007 §18.4).
+    /// Vectors the first of several publications carried: 0 when it was
+    /// lexical; the cached ones of this model when the replaced snapshot
+    /// served it (RFC 0007 §18.4); those of the model it served otherwise
+    /// ([`VectorsReport::serving`], §18.5).
     #[serde(default)]
     pub kept: u64,
+    /// The preset whose vectors the first publication carried while this
+    /// one was embedded: a model switch. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving: Option<String>,
+    /// The vectors are complete in the cache and not published
+    /// ([`Flip::Hold`]): the snapshot still serves what it served.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
     /// The store vector cache directory.
     pub cache_dir: String,
 }
@@ -254,6 +321,30 @@ struct Unit {
     node: u32,
     key: [u8; 32],
     text: String,
+}
+
+/// What the first publication of a pass carries (RFC 0007 §18.4, §18.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum First {
+    /// Every vector of the target: the only publication.
+    Complete,
+    /// The target's cached vectors; the other symbols are listed missing.
+    Target,
+    /// The cached vectors of the model the replaced snapshot served.
+    Serving,
+    /// No vectors.
+    Lexical,
+}
+
+/// The vectors of the model a snapshot served, for the symbols that
+/// still exist.
+struct ServingSet {
+    meta: VectorsMeta,
+    cache: VectorCache,
+    /// `(node, vector key, cache location)`, by node.
+    located: Vec<(u32, [u8; 32], (u8, u32))>,
+    /// Nodes without a vector of that model, by node.
+    missing: Vec<u32>,
 }
 
 /// The pass between the lexical write and the vector publication.
@@ -269,8 +360,12 @@ pub(crate) struct Pass {
     store: PathBuf,
     /// The catalog entry's root: names the progress record.
     root: String,
-    /// The snapshot being replaced has vectors of this model.
-    keep: bool,
+    /// What the first publication carries.
+    first: First,
+    /// The model the replaced snapshot served, when it is another one.
+    serving: Option<ServingSet>,
+    /// Whether this pass may publish the target's vectors.
+    target_allowed: bool,
 }
 
 impl Pass {
@@ -292,7 +387,12 @@ impl Pass {
             meta.max_dims,
             cfg.preset
         );
-        let mut units = build_units(graph, content, &meta)?;
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&cfg.switch_coverage),
+            "the switch coverage ({}) is outside 0..=1",
+            cfg.switch_coverage
+        );
+        let mut units = build_units(graph, content, &meta.embed_key, meta.token_budget)?;
         units.sort_by_key(|u| u.node);
         let root = vector_root(store);
         let cache = VectorCache::create(&root, &meta.embed_key.to_string(), meta.dims)
@@ -315,7 +415,40 @@ impl Pass {
             to_embed = misses.len(),
             "vectors: cache lookup"
         );
-        let keep = predecessor_has_vectors(store, entry_root, &meta.embed_key.to_string());
+        let served = predecessor_vectors(store, entry_root);
+        let same = served.as_ref().is_some_and(|m| m.embed_key == meta.embed_key.to_string());
+        let serving = match served.filter(|_| !same) {
+            Some(m) => match serving_set(&m, &units, meta.token_budget, graph, content, store) {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!(preset = %m.preset, "vectors: the vectors this snapshot served cannot be carried over: {e:#}");
+                    None
+                }
+            },
+            None => None,
+        };
+        let target_allowed = cfg.flip == Flip::Auto || same;
+        let cached = units.len() - misses.len();
+        let reached = units.is_empty() || cached as f64 / units.len() as f64 >= cfg.switch_coverage;
+        let first = if misses.is_empty() && target_allowed {
+            First::Complete
+        } else if target_allowed && cached > 0 && (same || reached) {
+            First::Target
+        } else if serving.is_some() {
+            First::Serving
+        } else {
+            First::Lexical
+        };
+        if let Some(s) = &serving {
+            info!(
+                serving = %s.meta.preset,
+                target = %meta.preset,
+                carried = s.located.len(),
+                target_cached = cached,
+                units = units.len(),
+                "vectors: model switch"
+            );
+        }
         Ok(Pass {
             cfg: cfg.clone(),
             meta,
@@ -327,15 +460,36 @@ impl Pass {
             report,
             store: store.to_path_buf(),
             root: entry_root.to_string(),
-            keep,
+            first,
+            serving,
+            target_allowed,
         })
     }
 
-    /// Whether the first publication carries the cached vectors (RFC 0007
-    /// §18.4, rule 2): some are cached and the snapshot being replaced
-    /// already answers with vectors of this model.
-    pub(crate) fn keeps_vectors(&self) -> bool {
-        self.keep && self.misses.len() < self.units.len()
+    /// What the first publication carries.
+    pub(crate) fn first(&self) -> First {
+        self.first
+    }
+
+    /// Whether the target's vectors stay unpublished ([`Flip::Hold`] on a
+    /// snapshot that serves another model, or none).
+    pub(crate) fn held(&self) -> bool {
+        !self.target_allowed
+    }
+
+    /// How many of the misses to embed before a partly covered segment of
+    /// the target is published: only when the first publication was not
+    /// the target's, [`EmbedConfig::switch_coverage`] is below 1 and it is
+    /// reached before the end. Rounded up to whole batches.
+    fn early_publication(&self) -> Option<usize> {
+        if !self.target_allowed || !matches!(self.first, First::Serving | First::Lexical) {
+            return None;
+        }
+        let total = self.units.len();
+        let cached = total - self.misses.len();
+        let need = (self.cfg.switch_coverage * total as f64).ceil() as usize;
+        let n = need.saturating_sub(cached).div_ceil(BATCH_UNITS) * BATCH_UNITS;
+        (n < self.misses.len() && cached + n > 0).then_some(n)
     }
 
     /// Whether a failure is an error (`--embed`) rather than a warning.
@@ -350,9 +504,16 @@ impl Pass {
 
     /// Loads the model and embeds the misses in batches ordered by key,
     /// appending each batch to the cache and rewriting the progress record.
+    /// `at_threshold` is called once, between two batches, when
+    /// [`EmbedConfig::switch_coverage`] is reached before the end: the
+    /// caller publishes the partly covered segment ([`Pass::build`]).
     /// An error leaves the record `failed`, an interruption `interrupted`
     /// ([`Interrupted`]); either way the batches appended stay.
-    pub(crate) fn embed_misses(&mut self, loader: &dyn EmbedderLoader) -> anyhow::Result<()> {
+    pub(crate) fn embed_misses(
+        &mut self,
+        loader: &dyn EmbedderLoader,
+        at_threshold: &mut dyn FnMut(&Pass) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         if self.misses.is_empty() {
             return Ok(());
         }
@@ -360,6 +521,11 @@ impl Pass {
         let mut order = self.misses.clone();
         order.sort_by_key(|&i| self.units[i].key);
         let chars: Vec<u64> = order.iter().map(|&i| self.units[i].text.len() as u64).collect();
+        let serving = self.serving.as_ref().filter(|_| self.first == First::Serving).map(|s| Serving {
+            preset: s.meta.preset.clone(),
+            embed_key: s.meta.embed_key.clone(),
+            units: s.located.len() as u64,
+        });
         let mut tracker = progress::Tracker::start(
             &self.store,
             progress::Start {
@@ -368,11 +534,12 @@ impl Pass {
                 model_key: &self.report.model_key,
                 total: self.units.len() as u64,
                 cached: self.report.cached,
+                serving,
             },
             chars,
             self.cfg.hooks.progress.clone(),
         );
-        let result = self.embed_batches(loader, &order, &mut tracker);
+        let result = self.embed_in_parts(loader, &order, &mut tracker, at_threshold);
         self.report.embedded = tracker.embedded();
         self.report.tokens = tracker.tokens();
         self.report.embed_ms = started.elapsed().as_millis() as u64;
@@ -392,31 +559,64 @@ impl Pass {
         }
     }
 
-    fn embed_batches(
-        &self,
+    /// The misses in one go, or in two with the early publication between
+    /// them ([`Pass::early_publication`]); the model is loaded once.
+    fn embed_in_parts(
+        &mut self,
         loader: &dyn EmbedderLoader,
         order: &[usize],
         tracker: &mut progress::Tracker,
+        at_threshold: &mut dyn FnMut(&Pass) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut embedder = None;
+        let Some(n) = self.early_publication() else {
+            return self.embed_batches(loader, order, order.len(), tracker, &mut embedder);
+        };
+        self.embed_batches(loader, &order[..n], order.len(), tracker, &mut embedder)?;
+        self.index = self.cache.index()?;
+        self.misses = order[n..].to_vec();
+        self.misses.sort_unstable();
+        self.first = First::Target;
+        at_threshold(self)?;
+        tracker.flipped();
+        self.embed_batches(loader, &order[n..], order.len(), tracker, &mut embedder)
+    }
+
+    /// Embeds `part` of the pass's `total` misses, loading the model into
+    /// `slot` on first use.
+    fn embed_batches(
+        &self,
+        loader: &dyn EmbedderLoader,
+        part: &[usize],
+        total: usize,
+        tracker: &mut progress::Tracker,
+        slot: &mut Option<Box<dyn Embedder>>,
     ) -> anyhow::Result<()> {
         let interrupted = || self.cfg.hooks.interrupt.as_ref().is_some_and(|f| f.load(Ordering::SeqCst));
         let stop = |tracker: &progress::Tracker| Interrupted {
             embedded: tracker.embedded(),
-            remaining: order.len() as u64 - tracker.embedded(),
+            remaining: total as u64 - tracker.embedded(),
         };
         if interrupted() {
             return Err(stop(tracker).into());
         }
-        match rueca_embed::budget::lower_priority(self.cfg.nice) {
-            Ok(Some(nice)) => info!(nice, "vectors: process priority lowered"),
-            Ok(None) => {}
-            Err(e) => warn!("vectors: cannot lower the process priority: {e}"),
-        }
-        let embedder = loader.load(&self.cfg)?;
-        anyhow::ensure!(
-            embedder.meta().embed_key == self.meta.embed_key && embedder.dims() == self.cache.dims(),
-            "the loaded model does not match its record (embed key or width)"
-        );
-        for batch in order.chunks(BATCH_UNITS) {
+        let embedder = match slot {
+            Some(e) => e,
+            None => {
+                match rueca_embed::budget::lower_priority(self.cfg.nice) {
+                    Ok(Some(nice)) => info!(nice, "vectors: process priority lowered"),
+                    Ok(None) => {}
+                    Err(e) => warn!("vectors: cannot lower the process priority: {e}"),
+                }
+                let e = loader.load(&self.cfg)?;
+                anyhow::ensure!(
+                    e.meta().embed_key == self.meta.embed_key && e.dims() == self.cache.dims(),
+                    "the loaded model does not match its record (embed key or width)"
+                );
+                slot.insert(e)
+            }
+        };
+        for batch in part.chunks(BATCH_UNITS) {
             if interrupted() {
                 return Err(stop(tracker).into());
             }
@@ -432,7 +632,7 @@ impl Pass {
             let p = tracker.batch(&counts, secs);
             info!(
                 embedded = p.units.embedded,
-                of = order.len(),
+                of = total,
                 cached = p.units.cached,
                 coverage = (p.coverage() * 1000.0).round() / 1000.0,
                 tokens_per_sec = p.rate.tokens_per_s.round(),
@@ -481,6 +681,26 @@ impl Pass {
         Ok(out)
     }
 
+    /// The vectors of the model the replaced snapshot served, read back
+    /// from that model's cache directory: every symbol it has a vector
+    /// for, the others listed as missing. The segment keeps that model's
+    /// `vectors.meta`, so its queries load that model.
+    pub(crate) fn build_serving(&self) -> anyhow::Result<VectorsWrite> {
+        let s = self.serving.as_ref().context("no serving vectors to carry over")?;
+        let mut out = VectorsWrite::new(s.meta.clone());
+        for &node in &s.missing {
+            out.push_missing(node)?;
+        }
+        for chunk in s.located.chunks(READ_ROWS) {
+            let locs: Vec<(u8, u32)> = chunk.iter().map(|(_, _, l)| *l).collect();
+            let rows = s.cache.read_located(&locs)?;
+            for ((node, key, _), row) in chunk.iter().zip(&rows) {
+                out.push(*node, *key, row)?;
+            }
+        }
+        Ok(out)
+    }
+
     /// `vectors.meta`: the model record with the segment's width, model key
     /// and the embedded labels.
     fn vectors_meta(&self) -> anyhow::Result<VectorsMeta> {
@@ -518,34 +738,72 @@ impl Pass {
     }
 
     /// The report, with the number of publications and the vectors the
-    /// first of two carried. The snapshot is fully covered: the entry's
-    /// progress record, if it has one, says `done`.
+    /// first of several carried. Every vector is in the cache: the entry's
+    /// progress record, if it has one, says `done` (and keeps naming the
+    /// model still served when the flip is held).
     pub(crate) fn finish(mut self, publications: u32, kept: u64) -> VectorsReport {
         self.report.publications = publications;
         self.report.kept = kept;
-        progress::mark_done(&self.store, &self.root, self.units.len() as u64, self.report.embedded);
+        self.report.held = self.held();
+        self.report.serving = self.serving.as_ref().map(|s| s.meta.preset.clone());
+        let held = self.held();
+        progress::mark_done(&self.store, &self.root, self.units.len() as u64, self.report.embedded, held);
         self.report
     }
 }
 
-/// Whether the catalog entry of `root` points at a segment with vectors of
-/// `embed_key` (any error reads as "no": the first publication is lexical).
-fn predecessor_has_vectors(store: &Path, root: &str, embed_key: &str) -> bool {
-    let Ok(st) = rueca_segment::Store::open(store) else { return false };
-    let Ok(entries) = st.entries() else { return false };
-    entries
-        .iter()
-        .find(|e| e.root == root)
-        .and_then(|e| st.open_segment(&e.segment_id).ok())
-        .and_then(|seg| seg.vectors_meta().map(|m| m.embed_key == embed_key && m.rows > 0))
-        .unwrap_or(false)
+/// `vectors.meta` of the segment the catalog entry of `root` points at,
+/// when it has vectors (any error reads as "none": the first publication
+/// is lexical).
+fn predecessor_vectors(store: &Path, root: &str) -> Option<VectorsMeta> {
+    let st = rueca_segment::Store::open(store).ok()?;
+    let entries = st.entries().ok()?;
+    let seg = st.open_segment(&entries.iter().find(|e| e.root == root)?.segment_id).ok()?;
+    seg.vectors_meta().filter(|m| m.rows > 0).cloned()
 }
 
-/// Every unit of the graph with its canonical text and key, file by file.
+/// The vectors of the model `served` names for the units that still
+/// exist, or `None` when they cannot be addressed: another canonical text
+/// version, or a cache directory that is gone (`rueca vectors gc`, another
+/// `RUECA_VECTOR_DIR`). The snapshot is then lexical until the flip.
+fn serving_set(
+    served: &VectorsMeta,
+    units: &[Unit],
+    target_budget: usize,
+    graph: &ResolvedGraph,
+    content: &(dyn Fn(&FileEntry) -> anyhow::Result<Vec<u8>> + Sync),
+    store: &Path,
+) -> anyhow::Result<Option<ServingSet>> {
+    if served.text_builder_version != TEXT_BUILDER_VERSION {
+        return Ok(None);
+    }
+    let Some(embed_key) = EmbedKey::from_hex(&served.embed_key) else { return Ok(None) };
+    let Some(cache) = VectorCache::open(&vector_root(store), &served.embed_key)? else { return Ok(None) };
+    // Same token budget, same canonical texts: only the keys differ.
+    let mut keys: Vec<(u32, [u8; 32])> = if served.token_budget == target_budget {
+        units.iter().map(|u| (u.node, *VectorKey::new(&embed_key, &u.text).as_bytes())).collect()
+    } else {
+        build_units(graph, content, &embed_key, served.token_budget)?.into_iter().map(|u| (u.node, u.key)).collect()
+    };
+    keys.sort_by_key(|k| k.0);
+    let index = cache.index()?;
+    let mut set = ServingSet { meta: served.clone(), cache, located: Vec::new(), missing: Vec::new() };
+    for (node, key) in keys {
+        match index.get(&key) {
+            Some(loc) => set.located.push((node, key, loc)),
+            None => set.missing.push(node),
+        }
+    }
+    Ok((!set.located.is_empty()).then_some(set))
+}
+
+/// Every unit of the graph with its canonical text (cut for
+/// `token_budget`) and its key under `embed_key`, file by file.
 fn build_units(
     graph: &ResolvedGraph,
     content: &(dyn Fn(&FileEntry) -> anyhow::Result<Vec<u8>> + Sync),
-    meta: &ModelMeta,
+    embed_key: &EmbedKey,
+    token_budget: usize,
 ) -> anyhow::Result<Vec<Unit>> {
     let mut by_file: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for (i, n) in graph.nodes.iter().enumerate() {
@@ -567,8 +825,8 @@ fn build_units(
                     let ms: Vec<&Node> = members
                         .get(&n)
                         .map_or_else(Vec::new, |v| v.iter().map(|&m| &graph.nodes[m as usize]).collect());
-                    let text = canonical_text(node, &file.path, &bytes, &ms, meta.token_budget);
-                    let key = *VectorKey::new(&meta.embed_key, &text).as_bytes();
+                    let text = canonical_text(node, &file.path, &bytes, &ms, token_budget);
+                    let key = *VectorKey::new(embed_key, &text).as_bytes();
                     Unit { node: n, key, text }
                 })
                 .collect())

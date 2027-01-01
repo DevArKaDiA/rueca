@@ -10,19 +10,24 @@
 //!   weights.
 //! - [`presets`] is the manifest compiled into the binary: per preset the
 //!   weights file (URL pinned to an upstream revision, sha256, size),
-//!   quantization, dimensions, pooling and query formatting. Weights are
-//!   never in the binary.
+//!   quantization, dimensions, pooling and query formatting, its role and
+//!   its tier. Weights are never in the binary.
+//! - [`registry`] is the catalogue of a process: the manifest plus the
+//!   deployer's own models, declared by environment (`RUECA_EMBED_MODEL`,
+//!   `RUECA_MODELS_FILE`); [`gguf`] reads what such a file declares.
 //! - [`ModelCache`] keeps weights under `<store>/models/<preset>/` (or
 //!   `$RUECA_MODEL_DIR`), downloads them with `ModelCache::pull` (feature
 //!   `embeddings`) only when asked (`rueca models pull`), verifies their
 //!   sha256 once and refuses a mismatch. Nothing downloads implicitly.
 //! - The llama.cpp backend (`backend::llama`, feature `embeddings`, default
 //!   on; Metal on Apple silicon, `cuda` as an opt-in feature) loads a GGUF
-//!   file, tokenizes with the tokenizer inside it, pools the last token and
-//!   L2-normalizes; with `dims` below the model width it truncates
-//!   (Matryoshka) and re-normalizes.
+//!   file, tokenizes with the tokenizer inside it, pools as the preset says
+//!   (last token, `[CLS]` or the mean) and L2-normalizes; with `dims` below
+//!   the model width it truncates (Matryoshka) and re-normalizes.
 //! - Queries get the preset's instruction, Qwen3's `Instruct: {task}\nQuery:{query}`
-//!   ([`presets::DEFAULT_CODE_INSTRUCTION`] by default); documents get none.
+//!   ([`presets::DEFAULT_CODE_INSTRUCTION`] by default), or its fixed
+//!   prefix (encoders); documents get the preset's document prefix, which
+//!   is empty for every built-in one.
 //!   Documents are cut at the keyed token budget ([`EmbedOptions::max_tokens`],
 //!   512 by default); queries at their own budget, 512 capped by the
 //!   preset's context, whatever the documents' budget.
@@ -47,16 +52,19 @@ pub mod config;
 #[cfg(feature = "embeddings")]
 mod download;
 mod error;
+pub mod gguf;
 pub mod hashing;
 pub mod key;
 pub mod presets;
+pub mod registry;
 pub mod vector;
 
 pub use cache::{CacheState, MODEL_DIR_ENV, ModelCache};
 pub use config::{EmbedArg, EmbedEnv, RetrievalConfig};
 pub use error::{Error, Result};
 pub use key::{Backend, EmbedKey, ModelKey, ModelMeta, TEXT_BUILDER_VERSION, VectorEncoding, VectorKey};
-pub use presets::{DEFAULT_PRESET, PRESETS, Preset, PresetStatus, preset};
+pub use presets::{DEFAULT_PRESET, PRESETS, Preset, PresetStatus, Role, Tier, preset};
+pub use registry::{Catalogue, catalogue};
 
 use presets::QueryStyle;
 
@@ -117,6 +125,9 @@ pub struct EmbedOptions {
     pub threads: Option<usize>,
     /// Run on the CPU even when a GPU backend is compiled in.
     pub cpu: bool,
+    /// A GPU backend was asked for by name (`RUECA_EMBED_BACKEND=metal`):
+    /// a GPU that does not initialize is an error instead of a CPU run.
+    pub require_gpu: bool,
     /// Query instruction for `Instruct` presets; `None` uses the preset's.
     pub query_instruction: Option<String>,
     /// Version of the text builder that produced the documents, keyed in
@@ -134,6 +145,7 @@ impl Default for EmbedOptions {
             batch_tokens: DEFAULT_BATCH_TOKENS,
             threads: None,
             cpu: false,
+            require_gpu: false,
             query_instruction: None,
             text_builder_version: TEXT_BUILDER_VERSION,
         }
@@ -146,12 +158,24 @@ impl EmbedOptions {
     /// # Errors
     ///
     /// [`Error::Invalid`] for a width outside the preset's Matryoshka range
-    /// or a token budget outside `2..=context`.
+    /// or a token budget outside `2..=context`; [`Error::WeightsMissing`]
+    /// for a custom `url` model whose width is unknown until it is pulled.
     pub fn output_dims(&self, preset: &Preset) -> Result<usize> {
-        if self.max_tokens < 2 || self.max_tokens > preset.context {
+        if preset.dims == 0 {
+            return Err(Error::WeightsMissing {
+                preset: preset.name.to_string(),
+                path: std::path::PathBuf::from(preset.weights.file_name),
+                url: preset.weights.url.to_string(),
+            });
+        }
+        if self.max_tokens < 2 {
+            return Err(Error::Invalid("the token budget must be at least 2".into()));
+        }
+        if self.max_tokens > preset.context {
             return Err(Error::Invalid(format!(
-                "--max-tokens must be within 2..={} for `{}`",
-                preset.context, preset.name
+                "the token budget of a document ({}) exceeds the context of `{}` ({} tokens): \
+                 this model cannot embed Rueca's texts",
+                self.max_tokens, preset.name, preset.context
             )));
         }
         if self.query_max_tokens.is_some_and(|q| q < 2 || q > preset.context) {
@@ -219,7 +243,10 @@ pub fn model_meta(preset: &Preset, opts: &EmbedOptions, rt: RuntimeInfo<'_>) -> 
     let batch = opts.batch_tokens.max(opts.max_tokens).max(query_budget);
     Ok(ModelMeta {
         preset: preset.name.to_string(),
-        model: format!("{}@{}", preset.model, preset.revision),
+        model: match preset.revision {
+            "" => preset.model.to_string(),
+            revision => format!("{}@{revision}", preset.model),
+        },
         model_sha256: sha256.to_string(),
         quantization: preset.quantization.to_string(),
         dims,

@@ -3,6 +3,7 @@
   rueca-bench setup  [--select] [--skip-s3] [--lang FAMILY ...]
   rueca-bench run    --arm {grep,cbm,rueca,vector,rueca-hybrid,rueca-semantic,all} --suite {s1,s3,data,health,org,s2,all} [--lang FAMILY ...] [--only ID ...] [--workers N] [--force] [--split gated|calibration]
   rueca-bench compare --arms ARM[:TAG] ... [--base grep] [--split calibration|gated|all] [--variant kw|raw|both] [--cache DIR] [--json OUT]
+  rueca-bench presets [--presets NAME ...] [--split calibration|gated|all] [--no-throughput] [--inputs N] [--cache DIR] [--json OUT]
   rueca-bench sweep  --arm rueca --mode hybrid|semantic [--alpha A,B,...] [--norm minmax,theoretical] [--n N,...] [--split calibration] [--lang FAMILY ...]
   rueca-bench report [--s2-only]
   rueca-bench check  [--baseline bench/results/scorecard.json] [--current FILE]
@@ -28,6 +29,7 @@ from pathlib import Path
 
 from . import check as check_mod
 from . import compare as compare_mod
+from . import presets as presets_mod
 from . import contracts as contracts_mod
 from . import data as data_mod
 from . import health as health_mod
@@ -105,6 +107,14 @@ def _compare(a: argparse.Namespace) -> None:
     print(compare_mod.render(res, a.variant), end="")
 
 
+def _presets(a: argparse.Namespace) -> None:
+    cache = Path(a.cache).resolve() if a.cache else CACHE
+    rep = presets_mod.report(cache, a.split, a.presets, not a.no_throughput, a.inputs)
+    if a.json:
+        write_json(Path(a.json), rep)
+    print(presets_mod.render(rep), end="")
+
+
 def _sweep(a: argparse.Namespace, langs: set[str] | None) -> None:
     try:
         sw = sweep_mod.Sweep(
@@ -155,6 +165,14 @@ def main(argv: list[str] | None = None) -> int:
     mp.add_argument("--variant", choices=["kw", "raw", "both"], default="both", help="query variants shown (the JSON always holds both)")
     mp.add_argument("--cache", default=None, help="bench cache to read (default: this checkout's .cache); never written")
     mp.add_argument("--json", default=None, help="also write the result as JSON to this file")
+
+    pp = sub.add_parser("presets", help="RFC 0007 §18.8 per-preset report: catalogue, CPU throughput per thread count, cached S1 quality per preset, partial-coverage rows of the default")
+    pp.add_argument("--presets", nargs="*", help="presets to report (default: every embedder of `rueca models list`)")
+    pp.add_argument("--split", choices=["calibration", "gated", "all"], default="calibration")
+    pp.add_argument("--no-throughput", action="store_true", help="skip `rueca embed --bench` (quality rows only)")
+    pp.add_argument("--inputs", type=int, default=presets_mod.BENCH_INPUTS, help="synthetic inputs per throughput run")
+    pp.add_argument("--cache", default=None, help="bench cache to read (default: this checkout's .cache); never written")
+    pp.add_argument("--json", default=None, help="also write the report as JSON to this file")
 
     wp = sub.add_parser("sweep", help="RFC 0007 §7.6 fusion sweep of the Rueca arm on the calibration split, then compare tables and the plateau choice")
     wp.add_argument("--suite", choices=["s1"], default="s1")
@@ -244,6 +262,8 @@ def main(argv: list[str] | None = None) -> int:
             contracts_mod.run(arms, force=a.force)  # cross-service edges (S2): one organization per group
     elif a.cmd == "compare":
         _compare(a)
+    elif a.cmd == "presets":
+        _presets(a)
     elif a.cmd == "sweep":
         _sweep(a, langs)
     elif a.cmd == "report":

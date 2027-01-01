@@ -478,6 +478,28 @@ While vectors are being embedded the answer says how complete they are
   `{"mode": "lexical", "coverage": 0.055, "eta_s": 14950}`: semantic
   ranking is on its way. An explicit `mode: "lexical"` reports neither.
 
+While the index is switching to another embedding model the answer keeps
+using the one it had, and names the one on its way
+([RFC 0007](rfcs/0007-semantic-search.md) §18.5):
+
+```json
+"retrieval": {"mode": "hybrid", "model": "qwen3-0.6b-q8:3f9a1c2b", "alpha": 0.5,
+              "coverage": 0.989,
+              "switch": {"model": "coderank-137m", "coverage": 0.41, "eta_s": 1320}}
+```
+
+- `model` and `coverage` describe the vectors the answer used: the
+  previous model's, complete except for the symbols added since the switch
+  began, which rank by BM25 alone.
+- `switch.model` is the preset being embedded, `switch.coverage` the share
+  of the symbols it has a vector for, `switch.eta_s` the seconds until it
+  is complete (omitted when nothing is running). When it completes the
+  index is republished and `model` becomes that preset; `switch` is
+  **omitted otherwise**.
+- A custom model is named `custom:<name>`. A process that was not told
+  about it (`RUECA_EMBED_MODEL` or `RUECA_MODELS_FILE` unset) answers
+  lexically, with a warning that names those variables.
+
 Results, grouped by snapshot and file in rank order (a group sits where its
 best result ranks):
 
@@ -1170,13 +1192,28 @@ rueca contracts [--org FILE|NAME | --root PATH] [--repo ID [--ref NAME]]
     once) up to --limit entries (default: all). Text by default (one line
     per entry), the envelope with --json.
 
-rueca models list | pull [PRESET] | rm PRESET | path PRESET [--store DIR] [--json]
-    Embedding weights (RFC 0007 §4.4): `list` prints the presets (status,
-    cache state, quantization, width, size); `pull` downloads a preset's
-    GGUF file (default: `[retrieval] preset` of <store>/rueca.toml, else
-    qwen3-0.6b-q8) and checks its size and sha256 — the only command that
-    downloads weights; `rm` deletes it; `path` prints where it lives. The
-    cache is $RUECA_MODEL_DIR, else <store>/models.
+rueca models list | pull [PRESET] | import PRESET FILE | rm PRESET | path PRESET [--store DIR] [--json]
+    The model catalogue and its weights (RFC 0007 §4.4, §18.5): `list`
+    prints every preset and custom model (role, tier, measured CPU
+    tokens/s, status, cache state, quantization, width, size); `pull`
+    downloads a model's GGUF file (default: RUECA_EMBED_MODEL, else
+    RUECA_EMBED_PRESET, else `[retrieval] preset` of <store>/rueca.toml,
+    else qwen3-0.6b-q8) and checks its size and sha256 — the only command
+    that downloads weights; `import` registers a local file as a preset's
+    weights after checking its sha256 (a conversion made by hand); `rm`
+    deletes it; `path` prints where it lives. The cache is
+    $RUECA_MODEL_DIR, else <store>/models. A custom model
+    (RUECA_EMBED_MODEL, RUECA_MODELS_FILE) is named `custom:<name>`; a
+    local one is used in place and never deleted.
+
+rueca vectors gc [--grace DURATION] [--dry-run] [--key EMBED_KEY ...] [--store DIR] [--json]
+    Deletes the vector cache directories nothing uses, which is what a
+    model switch leaves behind (RFC 0007 §18.5). A directory is kept while
+    a segment in the store has its vectors or a vectors pass names it, and
+    for --grace (default 24h; `0` deletes at once) after its last write.
+    --dry-run reports without deleting. Under RUECA_VECTOR_DIR, which
+    other stores may share, only the directories named with --key (an
+    embed key or the start of one) are deleted.
 
 rueca embed [--preset P] [--dims N] [--max-tokens N] [--batch N] [--cpu] [--threads N]
             [--instruction TEXT] [--input FILE|-] [--output FILE|-] [--format jsonl|f32le]

@@ -9,9 +9,16 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// or embedding.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The preset name is not in the manifest.
-    #[error("unknown preset `{0}`; `rueca models list` shows the presets")]
-    UnknownPreset(String),
+    /// The preset name is not in the catalogue.
+    #[error("unknown preset `{name}`; the presets are: {known}{hint}")]
+    UnknownPreset {
+        /// The name asked for.
+        name: String,
+        /// Every usable name, comma-separated.
+        known: String,
+        /// What else to say (how a custom model is declared), or empty.
+        hint: String,
+    },
     /// The preset exists but cannot be used by this build yet.
     #[error("preset `{preset}` is {status}: {reason}")]
     Unavailable {

@@ -24,6 +24,9 @@ impl ModelCache {
     /// network and I/O errors, [`Error::Sha256Mismatch`].
     pub fn pull(&self, preset: &Preset, progress: Progress<'_>) -> Result<PathBuf> {
         let w = preset.pullable()?;
+        if w.local.is_some() || w.url.is_empty() {
+            return Err(Error::Invalid(format!("`{}` is a local file: there is nothing to download", preset.name)));
+        }
         let path = self.weights_path(preset);
         if self.state(preset) == crate::cache::CacheState::Verified {
             return Ok(path);
@@ -53,7 +56,9 @@ fn fetch(w: &WeightsFile, part: &Path, progress: Progress<'_>) -> Result<()> {
         .into();
     let net = |e: ureq::Error| Error::Download { url: w.url.to_string(), message: e.to_string() };
     let response = agent.get(w.url).call().map_err(net)?;
-    let mut reader = response.into_body().into_with_config().limit(w.bytes).reader();
+    // A custom entry may not declare its size (0): the sha256 still decides.
+    let limit = if w.bytes == 0 { u64::MAX } else { w.bytes };
+    let mut reader = response.into_body().into_with_config().limit(limit).reader();
     let file = File::create(part).map_err(|e| Error::io(format!("cannot create {}", part.display()), e))?;
     let mut out = BufWriter::new(file);
     let sha = copy_hashing(&mut reader, &mut out, w, progress)?;
@@ -81,7 +86,7 @@ fn copy_hashing(reader: &mut dyn Read, out: &mut dyn Write, w: &WeightsFile, pro
         done += n as u64;
         progress(done, w.bytes);
     }
-    if done != w.bytes {
+    if w.bytes != 0 && done != w.bytes {
         return Err(Error::Download { url: url(), message: format!("got {done} bytes, expected {}", w.bytes) });
     }
     Ok(hex(&hasher.finalize()))

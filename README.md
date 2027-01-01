@@ -356,9 +356,67 @@ speeds indexing up; nothing needs one.
 | `RUECA_EMBED_THREADS` (`threads`) | Threads of bulk embedding, used as given | usable cores − reserve |
 | `RUECA_EMBED_RESERVE_CORES` (`reserve_cores`) | Cores bulk embedding leaves free | 1 (`rueca index`), 0 (`rueca embed`) |
 | `RUECA_EMBED_NICE` (`nice`) | Niceness added to the embedding process; `0`: none | 10 (`rueca index`), 0 (`rueca embed`) |
-| `RUECA_EMBED_BACKEND` (`backend`) | Where bulk embedding runs: `auto` (the build's GPU if any) or `cpu` | `auto` |
+| `RUECA_EMBED_BACKEND` (`backend`) | Where bulk embedding runs: `auto` (the build's GPU if it starts, else the CPU), `cpu`, or a GPU by name (`metal`, `cuda`, `vulkan`), which is an error when the build lacks it | `auto` |
 | `RUECA_EMBED_QUERY_THREADS` (`query_threads`) | Threads of the query-time embedder | min(4, usable cores) |
 | `RUECA_EMBED_QUERY_BACKEND` (`query_backend`) | Where a question is embedded: `cpu`, or `auto` to use the build's GPU | `cpu` |
+
+**The model is yours to choose** (RFC 0007 §18.5). The project measures
+what it ships and gates only its default; nothing refuses a model for
+being below it.
+
+```sh
+rueca models list                          # the catalogue: role, tier, measured CPU tokens/s, what is in the cache
+rueca index --embed=jina-v2-base-code-161m # a preset by name (or RUECA_EMBED_PRESET)
+RUECA_EMBED_MODEL=/models/mine.gguf rueca index --embed    # your own GGUF embedder
+```
+
+| Preset | Model | License | Size | CPU tokens/s | File Acc@5 / Function Acc@10 |
+|---|---|---|---:|---:|---:|
+| `qwen3-0.6b-q8` | Qwen3-Embedding-0.6B, `Q8_0` — **default** | Apache-2.0 | 639 MB | 1,450 | 82.9 / 70.1 |
+| `coderank-137m` | CodeRankEmbed, `f16` ¹ | MIT | 274 MB | 5,838 | 80.8 / 65.9 |
+| `coderank-137m-q8` | CodeRankEmbed, `Q8_0` ¹ | MIT | 146 MB | 8,456 | 81.3 / 66.5 |
+| `jina-v2-base-code-161m` | jina-embeddings-v2-base-code, `Q8_0` | Apache-2.0 | 173 MB | 7,901 | 80.3 / 65.9 |
+| `granite-small-47m` | granite-embedding-small-english-r2, `f16` ¹ | Apache-2.0 | 97 MB | 15,964 | 82.9 / 65.3 |
+| `minilm-l6-22m` | all-MiniLM-L6-v2, `f16` ¹ | Apache-2.0 | 46 MB | 34,657 | 80.3 / 60.5 |
+| — | BM25 alone / Rueca lexical | | | | 80.3 / 58.7 · 77.7 / 64.1 |
+
+CPU tokens/s on an Apple M4 Pro, 9 threads; quality is hybrid search on
+the S1 calibration split (193 instances) with the issue text as the
+question. ¹ A conversion made by Rueca that is not published yet: build
+it with llama.cpp's converter and register it with `rueca models import`
+([how it works, §10](docs/how-it-works.md#10-embeddings-rfc-0007)).
+
+- **Your own model.** `RUECA_EMBED_MODEL` is a local GGUF file (or an
+  `https://` URL with `RUECA_EMBED_MODEL_SHA256`, downloaded by `rueca
+  models pull`). Width, context and pooling are read from the file. It is
+  named `custom:<file stem>` and listed as `unmeasured`. Set the same
+  variables for `rueca mcp` and `rueca query`: a process that does not
+  know the model answers lexically and says so.
+- **Several models.** `RUECA_MODELS_FILE` is a TOML file of `[[model]]`
+  entries (`name`, `url` + `sha256` or `path`, `dims`, `pooling`,
+  `query_prefix`, …), each chosen by name: `--embed=custom:<name>`.
+- **Switching is safe.** Change the preset and index again: answers stay
+  hybrid on the old model while the new one is embedded (resumably, like
+  any embed), and flip when it is complete. `rueca status` shows
+  `qwen3-0.6b-q8 98.9% → coderank-137m 41.0% (ETA 22 min)`. Afterwards
+  `rueca vectors gc` frees the old vectors once nothing has used them for
+  a day. `rueca index --org FILE --embed` switches an organization's
+  members together.
+- **A bad choice fails early.** An unknown preset, a file that is not a
+  GGUF embedder, a sha256 or width that differs, a missing pooling, a
+  backend the build lacks: each is an error naming the variable, before
+  anything is published.
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `RUECA_EMBED_PRESET` (`preset`) | Embedder preset (does not enable embedding) | `qwen3-0.6b-q8` |
+| `RUECA_EMBED_MODEL` | A GGUF embedder of your own, instead of a preset: a path, or an `https://` URL | unset |
+| `RUECA_EMBED_MODEL_SHA256` | Its sha256: required for a URL, checked for a path | unset |
+| `RUECA_EMBED_INSTRUCTION` / `RUECA_EMBED_QUERY_PREFIX` | How that model takes a query: `Instruct: {instruction}\nQuery:`, or a fixed prefix | no prefix |
+| `RUECA_EMBED_DOCUMENT_PREFIX` | What every document starts with for that model | none |
+| `RUECA_EMBED_POOLING` | `last`, `cls` or `mean`, when the GGUF does not declare it | from the file |
+| `RUECA_MODELS_FILE` | TOML file of extra catalogue entries | unset |
+| `RUECA_EMBED_SWITCH_COVERAGE` (`switch_coverage`) | Share of the symbols a newly chosen model must cover before its vectors are published | `1.0` (complete) |
 
 **What it costs.** On an M4 Pro (10 performance cores), indexing Rueca
 itself (15,951 symbols, 2.4 M tokens) takes 9 min with Metal (4,380
@@ -367,15 +425,17 @@ once. A hybrid question costs 60 ms on a warm MCP server (84 ms while a
 CPU embed of another repository runs, p95 112 ms; lexical answers stay
 near 1 ms); a CLI query pays the model load on every call, about 0.25 s.
 
-**When it helps.** On the S1 calibration split (118 instances, File Acc@5 /
+**When it helps.** On the S1 calibration split (193 instances, File Acc@5 /
 Function Acc@10), natural-language questions (the issue text) gain: hybrid
-83.1 / 70.1 against BM25 78.8 / 57.9 (Function +12.1, 95% interval +2.8 …
-+21.5). Keyword queries do not: hybrid 73.7 / 56.1 against BM25 72.9 / 57.9.
+82.9 / 70.1 against BM25 80.3 / 58.7 (Function +11.4, 95% interval +4.2 …
++18.6) and against Rueca's own lexical ranking 77.7 / 64.1. Keyword
+queries do not: hybrid 75.6 / 55.1 against BM25 73.6 / 53.9.
 Details in [how it works, §10](docs/how-it-works.md#10-embeddings-rfc-0007)
 and [the decisions log](docs/decisions.md).
 
-`rueca models list | pull | path | rm` manage the weights, and `rueca embed`
-embeds JSON lines in batch (the bench's vector arm).
+`rueca models list | pull | import | path | rm` manage the weights, `rueca
+vectors gc` the vector cache, and `rueca embed` embeds JSON lines in batch
+(the bench's vector arm).
 
 ## Use it from an agent
 
@@ -621,7 +681,7 @@ absolute floors and aspirational targets).
 | **Quality bar** | Benchmark rebuilt for trustworthy numbers; every language but SQL `stable` against the floors of [RFC 0004](docs/rfcs/0004-quality-and-benchmark.md) | ✅ done, Rust included; SQL is `preview` |
 | **Agent responses** | Pinned ids, snapshot envelope, `ref` and multi-repo queries, collapse across refs, compact output, tokens per correct answer ([RFC 0005](docs/rfcs/0005-agent-responses.md)) | ✅ landed (pinned ids, envelope, multi-repo, compact output, token metric; other refs with `--ref` and collapse across refs, in local mode and over an organization) |
 | **First public release** | `0.1.0` on crates.io and GitHub Releases | ✅ `0.2.0-alpha.1` published; `0.2.0` follows |
-| **Retrieval** | Semantic search inside `search_symbols` ([RFC 0007](docs/rfcs/0007-semantic-search.md)): Qwen3-Embedding presets (default `qwen3-0.6b-q8`), weights downloaded only on request; vectors keyed by content hash, cached in the store and reused across branches, refs, worktrees and repositories; BM25 and an exhaustive int8 vector scan fused by a convex combination (min-max, α 0.5, N 100); opt-in locally | 🚧 phases 0–1 landed (`rueca-embed`, `rueca models`, `rueca embed`, `rueca index --embed` / `RUECA_EMBED`, `search_symbols` `mode` and `retrieval`, the bench's vector and hybrid arms); next: the CPU-first amendment (RFC 0007 §18, design: CPU by default with an optional GPU, a core reserve for the query path, resumable indexing with an ETA and coverage in answers, embedder and reranker presets chosen by environment), then graph expansion and the centrality prior, organization scope and service mode |
+| **Retrieval** | Semantic search inside `search_symbols` ([RFC 0007](docs/rfcs/0007-semantic-search.md)): Qwen3-Embedding presets (default `qwen3-0.6b-q8`), weights downloaded only on request; vectors keyed by content hash, cached in the store and reused across branches, refs, worktrees and repositories; BM25 and an exhaustive int8 vector scan fused by a convex combination (min-max, α 0.5, N 100); opt-in locally | 🚧 phases 0–1 landed (`rueca-embed`, `rueca models`, `rueca embed`, `rueca index --embed` / `RUECA_EMBED`, `search_symbols` `mode` and `retrieval`, the bench's vector and hybrid arms), and the first two parts of the CPU-first amendment (RFC 0007 §18): CPU by default with an optional GPU, a core reserve for the query path, resumable indexing with an ETA and coverage in answers; a model registry (encoder presets, custom models by environment, switching models without a lexical gap, `rueca vectors gc`). Next: rerankers and endpoints, embedding in service mode, then graph expansion and the centrality prior |
 | **Precision layer** | Optional compiler-grade edges imported from SCIP indexes | 🗺️ planned |
 | **Service mode** | One container, segments in object storage, MCP over HTTP, organization-wide indexing, embeddings on CPU with an optional GPU ([RFC 0008](docs/rfcs/0008-service-mode.md)): one image with `query` / `indexer` roles, per-repository catalogs and packs written by compare-and-swap (no lock, no database), stateless Streamable HTTP with OIDC or static tokens and deny-by-default visibility, webhooks as hints over adaptive polling, child-process isolation per ref, retention for branches and PRs | 🚧 phases 0–2 landed (`rueca-storage`: memory / file / S3-compatible stores with compare-and-swap; `rueca-service`: publish, pull, generations, garbage collection, jobs and leases, reconciler, updater; `rueca serve`: the query role — stateless MCP over HTTP, static tokens and OIDC, visibility rules, deadlines, rate limits, health and metrics — and the indexer role — git mirrors with filtered fetches, `index-worker` child processes, webhooks for GitHub / GitLab / Bitbucket, adaptive polling, pull-request lifecycle; the container image); next: phase 3 — `embed` jobs on CPU indexers (a GPU or an endpoint optional) and inventory discovery, after RFC 0007 §18 lands |
 | **Organization graph** | Per-repository graphs stay the unit; one organization graph on top with a single symbol index, cross-repository edges (packages, then contracts) and scoped queries; local `--org` first ([RFC 0006](docs/rfcs/0006-org-graph.md)) | ✅ phases 1–4 landed (organization symbol index, scoped queries, local `--org`, repository routing, cross-repository package edges, Cargo included; refs / branches / PRs over the organization with `--ref` and `refs = [...]`, collapse across refs; contracts: HTTP / OpenAPI / protobuf-gRPC edges across repositories, `list_contracts`) |
