@@ -871,3 +871,50 @@ fn gc_deletes_only_unreferenced_directories_past_the_grace() {
     let named = GcOptions { keys: vec![key.to_string_lossy()[..8].to_string()], ..now.clone() };
     assert_eq!(actions(&named), [(Some("new-model".to_string()), GcAction::Referenced)]);
 }
+
+fn endpoint() -> rueca_embed::EndpointConfig {
+    rueca_embed::EndpointConfig {
+        url: "http://gpu-box.internal:8080/v1".into(),
+        model: "qwen3".into(),
+        key: Some("token".into()),
+        backoff: Default::default(),
+    }
+}
+
+/// An accelerator endpoint sends code out of the process: without
+/// `allow_remote` the run is refused before anything is read, published or
+/// loaded, and the message names the variable and the key.
+#[test]
+fn an_endpoint_without_allow_remote_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let (root, store) = (base.join("app-repo"), base.join("store"));
+    repo(&root);
+    let loader = Hashing::new(64);
+    let cfg = EmbedConfig {
+        endpoint: Some(endpoint()),
+        allow_remote_file: "/store/rueca.toml".into(),
+        ..embed(None).unwrap()
+    };
+    assert!(!cfg.allow_remote, "false by default");
+    let err = index_worktree_with_embedder(&opts(&root, &store, Some(cfg.clone())), &[], &loader).unwrap_err();
+    assert!(matches!(err.downcast_ref::<rueca_embed::Error>(), Some(rueca_embed::Error::RemoteNotAllowed(_))));
+    let text = format!("{err:#}");
+    assert!(
+        text.contains(
+            "RUECA_EMBED_ENDPOINT would send the text of every embedded symbol to http://gpu-box.internal:8080"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("`[retrieval] allow_remote = true` in /store/rueca.toml"), "{text}");
+    assert!(!text.contains("token"), "the bearer token is never printed: {text}");
+    assert_eq!(loader.loads.load(Ordering::SeqCst), 0);
+    assert!(Store::open(&store).map(|s| s.entries().unwrap().is_empty()).unwrap_or(true), "nothing was published");
+    // The endpoint is not part of what a configuration serializes.
+    assert!(!serde_json::to_string(&cfg).unwrap().contains("gpu-box"));
+
+    // Allowed: the run goes on (this loader stands in for the endpoint).
+    let allowed = EmbedConfig { allow_remote: true, ..cfg };
+    let report = index_worktree_with_embedder(&opts(&root, &store, Some(allowed)), &[], &loader).unwrap();
+    assert_eq!(report.vectors.unwrap().embedded, 6);
+}

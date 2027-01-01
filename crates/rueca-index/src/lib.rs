@@ -313,6 +313,11 @@ pub fn index_worktree_with_embedder(
     loader: &dyn EmbedderLoader,
 ) -> anyhow::Result<IndexReport> {
     let started = Instant::now();
+    // Before anything is read or published: code leaves the process only
+    // with `allow_remote` (RFC 0007 §18.6).
+    if let Some(cfg) = &opts.embed {
+        cfg.remote_gate()?;
+    }
     let pinned = opts.pinned()?;
     let root = fs::canonicalize(&opts.root).with_context(|| format!("cannot access {}", opts.root.display()))?;
     anyhow::ensure!(root.is_dir(), "{} is not a directory", root.display());

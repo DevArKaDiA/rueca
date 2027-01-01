@@ -111,6 +111,19 @@ pub struct EmbedConfig {
     /// Who decides when the snapshot flips to this model.
     #[serde(default)]
     pub flip: Flip,
+    /// The accelerator endpoint that embeds the documents in place of the
+    /// local runtime (`RUECA_EMBED_ENDPOINT`, RFC 0007 §18.6). It holds a
+    /// token, so it is never serialized.
+    #[serde(skip)]
+    pub endpoint: Option<rueca_embed::EndpointConfig>,
+    /// Whether code may leave the process (`[retrieval] allow_remote`):
+    /// without it, a configuration that sends any out is refused before
+    /// the run starts ([`EmbedConfig::remote_gate`]).
+    #[serde(default)]
+    pub allow_remote: bool,
+    /// The file whose `allow_remote` was read, for the refusal's message.
+    #[serde(default)]
+    pub allow_remote_file: String,
     /// Interruption and progress reporting; not part of the configuration.
     #[serde(skip)]
     pub hooks: EmbedHooks,
@@ -200,12 +213,42 @@ impl Default for EmbedConfig {
             require_gpu: false,
             switch_coverage: 1.0,
             flip: Flip::Auto,
+            endpoint: None,
+            allow_remote: false,
+            allow_remote_file: String::new(),
             hooks: EmbedHooks::default(),
         }
     }
 }
 
 impl EmbedConfig {
+    /// Refuses a configuration that sends code out of the process (an
+    /// accelerator endpoint, a `remote:` provider preset) unless
+    /// `allow_remote` is set (RFC 0007 §3.5, §18.6).
+    ///
+    /// # Errors
+    ///
+    /// [`rueca_embed::Error::RemoteNotAllowed`], naming the variable and
+    /// the key.
+    pub fn remote_gate(&self) -> rueca_embed::Result<()> {
+        let file = match self.allow_remote_file.as_str() {
+            "" => "the store's rueca.toml",
+            f => f,
+        };
+        if rueca_embed::is_remote_preset(&self.preset) {
+            let spec = rueca_embed::provider::RemoteSpec::embedder(&self.preset)?;
+            let asked_by = format!("the preset `{}`", self.preset);
+            let what = rueca_embed::RemoteUse { asked_by: &asked_by, sends: &spec.sends(), file };
+            rueca_embed::remote_gate(self.allow_remote, what)?;
+        }
+        if let Some(e) = &self.endpoint {
+            let sends = format!("the text of every embedded symbol to {}", e.origin());
+            let asked_by = rueca_embed::endpoint::EMBED_ENDPOINT_ENV;
+            rueca_embed::remote_gate(self.allow_remote, rueca_embed::RemoteUse { asked_by, sends: &sends, file })?;
+        }
+        Ok(())
+    }
+
     /// The embedder options: full width (the cache's), the canonical text
     /// version.
     pub fn options(&self) -> EmbedOptions {
@@ -258,21 +301,57 @@ impl PresetLoader {
     fn preset(cfg: &EmbedConfig) -> anyhow::Result<&'static rueca_embed::Preset> {
         Ok(rueca_embed::catalogue()?.embedder(&cfg.preset)?)
     }
+
+    /// A provider preset has no local weights, so an accelerator endpoint
+    /// has nothing to stand in for.
+    fn provider(cfg: &EmbedConfig) -> anyhow::Result<bool> {
+        let remote = rueca_embed::is_remote_preset(&cfg.preset);
+        anyhow::ensure!(
+            !(remote && cfg.endpoint.is_some()),
+            "{} is set with the provider preset `{}`: an accelerator endpoint serves a model the catalogue has as a \
+             file; unset one of them",
+            rueca_embed::endpoint::EMBED_ENDPOINT_ENV,
+            cfg.preset
+        );
+        Ok(remote)
+    }
 }
 
 impl EmbedderLoader for PresetLoader {
     fn describe(&self, cfg: &EmbedConfig) -> anyhow::Result<ModelMeta> {
-        Ok(rueca_embed::backend::describe(Self::preset(cfg)?, &cfg.options())?)
+        if Self::provider(cfg)? {
+            return Ok(rueca_embed::backend::describe_named(&cfg.preset, &cfg.options())?);
+        }
+        let meta = rueca_embed::backend::describe(Self::preset(cfg)?, &cfg.options())?;
+        Ok(match &cfg.endpoint {
+            Some(e) => rueca_embed::endpoint::endpoint_meta(meta, e),
+            None => meta,
+        })
     }
 
     fn check(&self, cfg: &EmbedConfig) -> anyhow::Result<()> {
-        rueca_embed::ModelCache::for_store(&self.store).resolve(Self::preset(cfg)?)?;
+        rueca_embed::backend::check_named(&rueca_embed::ModelCache::for_store(&self.store), &cfg.preset)?;
         Ok(())
     }
 
+    /// With an accelerator endpoint the local file is still loaded: it
+    /// embeds the probe's texts, decides what a token budget keeps, and is
+    /// what queries use. The endpoint is refused unless the probe passes.
     fn load(&self, cfg: &EmbedConfig) -> anyhow::Result<Box<dyn Embedder>> {
+        cfg.remote_gate()?;
         let cache = rueca_embed::ModelCache::for_store(&self.store);
-        Ok(rueca_embed::backend::load(&cache, Self::preset(cfg)?, &cfg.options())?)
+        if Self::provider(cfg)? {
+            warn!(preset = %cfg.preset, "embedding with a provider: symbol text leaves this machine, and so will queries");
+            return Ok(rueca_embed::backend::load_named(&cache, &cfg.preset, &cfg.options())?);
+        }
+        let local = rueca_embed::backend::load(&cache, Self::preset(cfg)?, &cfg.options())?;
+        Ok(match &cfg.endpoint {
+            Some(e) => {
+                info!(endpoint = %e.origin(), model = %e.model, "embedding documents through an endpoint");
+                rueca_embed::backend::through_endpoint(local, e.clone())?
+            }
+            None => local,
+        })
     }
 }
 

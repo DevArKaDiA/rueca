@@ -544,6 +544,63 @@ mod embed {
         vec![("local/billing".to_string(), a.to_string()), ("local/payments".to_string(), b.to_string())]
     }
 
+    /// The organization file decides whether its members' code may leave
+    /// the process: `allow_remote = false` there refuses an endpoint even
+    /// when the store allows it, and `true` allows it.
+    #[test]
+    fn the_organization_file_decides_allow_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let store = base.join("store");
+        write(&base.join("billing"), "billing/invoice.py", "def issue_invoice(order):\n    return order\n");
+        let file = base.join("rueca-org.toml");
+        let org = |retrieval: &str| {
+            fs::write(&file, format!("name = \"acme\"\n[[repo]]\npath = \"billing\"\n{retrieval}")).unwrap();
+            OrgConfig::load(&file).unwrap()
+        };
+        assert_eq!(org("").allow_remote, None);
+        assert_eq!(org("[retrieval]\nallow_remote = true\n").allow_remote, Some(true));
+        fs::write(&file, "name = \"acme\"\n[retrieval]\nallow = true\n").unwrap();
+        assert!(OrgConfig::load(&file).is_err(), "unknown keys are rejected");
+
+        let endpoint = rueca_embed::EndpointConfig {
+            url: "http://gpu-box:8080".into(),
+            model: "m".into(),
+            key: None,
+            backoff: Default::default(),
+        };
+        let run = |config: OrgConfig, store_allows: bool| {
+            let model = Model::new(64, "hashing", None);
+            let embed = EmbedConfig {
+                preset: "hashing".into(),
+                endpoint: Some(endpoint.clone()),
+                allow_remote: store_allows,
+                ..EmbedConfig::default()
+            };
+            let opts = OrgIndexOptions {
+                config,
+                store: store.clone(),
+                budget: Default::default(),
+                threads: Some(2),
+                only: None,
+                embed: Some(embed),
+            };
+            (index_org_with_embedder(&opts, &model), model.loads.load(Ordering::SeqCst))
+        };
+        // The file forbids it, whatever the store says.
+        let (r, loads) = run(org("[retrieval]\nallow_remote = false\n"), true);
+        let text = format!("{:#}", r.unwrap_err());
+        assert!(text.contains("RUECA_EMBED_ENDPOINT would send"), "{text}");
+        assert!(text.contains("in the file of organization `acme` (rueca-org.toml)"), "{text}");
+        assert_eq!(loads, 0);
+        assert!(current_generation(&store, "acme").unwrap().is_none(), "no member was indexed");
+        // The file says nothing: the store's key decides.
+        assert!(run(org(""), false).0.is_err());
+        // The file allows it.
+        let (r, loads) = run(org("[retrieval]\nallow_remote = true\n"), false);
+        assert_eq!((r.unwrap().indexed.len(), loads), (1, 1));
+    }
+
     #[test]
     fn members_switch_model_in_one_generation() {
         let dir = tempfile::tempdir().unwrap();

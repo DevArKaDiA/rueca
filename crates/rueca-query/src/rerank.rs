@@ -14,6 +14,10 @@
 //! - **Scores** stay monotone with the order: a reranked candidate's score
 //!   is the reranker's relevance `p ∈ [0, 1]`; a candidate below K keeps
 //!   its first-stage score scaled under half the lowest reranked `p`.
+//! - **An endpoint** (`RUECA_RERANK_ENDPOINT`) replaces the local weights:
+//!   the query and the candidates' text go to that server, which needs
+//!   `[retrieval] allow_remote = true` in the store's `rueca.toml`, and
+//!   the answer says so (`retrieval.remote` holds `"rerank"`).
 //! - **Where it runs**: on the query budget (`rueca_embed::budget`), the
 //!   CPU with a few threads unless `RUECA_EMBED_QUERY_BACKEND=auto`.
 //! - **When it cannot run** (no weights, a bad setting, a runtime
@@ -57,6 +61,33 @@ pub struct PresetRerankerLoader {
 
 impl RerankerLoader for PresetRerankerLoader {
     fn load(&self, settings: &RerankSettings) -> anyhow::Result<Arc<dyn Reranker>> {
+        if let Some(endpoint) = &settings.endpoint {
+            // The query and the candidates' text go to the server: only
+            // with `allow_remote` (RFC 0007 §18.6).
+            let file = self.store.join(rueca_embed::config::CONFIG_FILE);
+            let sends = format!("each query and the text of its first candidates to {}", endpoint.origin());
+            rueca_embed::remote_gate(
+                rueca_embed::RetrievalConfig::load(&self.store)?.remote_allowed(),
+                rueca_embed::RemoteUse {
+                    asked_by: rueca_embed::endpoint::RERANK_ENDPOINT_ENV,
+                    sends: &sends,
+                    file: &file.to_string_lossy(),
+                },
+            )?;
+            return Ok(Arc::from(rueca_embed::backend::endpoint_reranker(endpoint.clone())?));
+        }
+        if let Some(name) = settings.preset.as_deref().filter(|p| rueca_embed::is_remote_preset(p)) {
+            // A provider reranker: the same rule, and its API key.
+            let spec = rueca_embed::provider::RemoteSpec::parse(name)?;
+            let sends = spec.map(|s| s.sends()).unwrap_or_default();
+            let file = self.store.join(rueca_embed::config::CONFIG_FILE);
+            let asked_by = format!("the reranker `{name}`");
+            rueca_embed::remote_gate(
+                rueca_embed::RetrievalConfig::load(&self.store)?.remote_allowed(),
+                rueca_embed::RemoteUse { asked_by: &asked_by, sends: &sends, file: &file.to_string_lossy() },
+            )?;
+            return Ok(Arc::from(rueca_embed::backend::remote_reranker(name)?));
+        }
         let cache = rueca_embed::ModelCache::for_store(&self.store);
         let catalogue = rueca_embed::catalogue()?;
         let preset = match &settings.preset {

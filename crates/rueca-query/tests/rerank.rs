@@ -119,7 +119,7 @@ fn engine(store: &Path, root: &Path) -> Engine {
 }
 
 fn on(k: usize) -> RerankSettings {
-    RerankSettings { on: true, k, preset: None }
+    RerankSettings { on: true, k, ..RerankSettings::default() }
 }
 
 /// Result names in rank order.
@@ -156,7 +156,7 @@ fn off_by_default_and_byte_equal() {
     let loader = Loader::keyword("gear");
     let plain = engine(&store, &root);
     let off = engine(&store, &root)
-        .with_rerank(RerankSettings { on: false, k: 3, preset: Some("keyword".into()) })
+        .with_rerank(RerankSettings { on: false, k: 3, preset: Some("keyword".into()), endpoint: None })
         .with_reranker(loader.clone());
     for q in queries() {
         let a = serde_json::to_vec(&plain.call("search_symbols", q.clone()).unwrap()).unwrap();
@@ -251,4 +251,44 @@ fn a_reranker_that_cannot_load_keeps_the_first_stage_order() {
         assert!(after["retrieval"].get("reranker").is_none());
     }
     assert_eq!(loader.loads.load(Ordering::SeqCst), 1);
+}
+
+/// A reranker endpoint sends the query and the candidates out of the
+/// process: the built-in loader refuses it without `allow_remote`, before
+/// any request, and the answer keeps the first-stage order and says why.
+/// (`crates/rueca-cli/tests/remote.rs` reranks through a served endpoint.)
+#[test]
+fn a_reranker_endpoint_without_allow_remote_is_refused() {
+    let (_dir, root, store) = indexed(false);
+    // Nothing listens here: a request would fail in another way.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let settings = RerankSettings {
+        on: true,
+        endpoint: Some(rueca_embed::EndpointConfig {
+            url: url.clone(),
+            model: "served-reranker".into(),
+            key: Some("token".into()),
+            backoff: Default::default(),
+        }),
+        ..RerankSettings::default()
+    };
+    let args = json!({"query": "settings", "scores": true});
+    let before = engine(&store, &root).call("search_symbols", args.clone()).unwrap();
+    for file in [None, Some("[retrieval]\nallow_remote = false\n")] {
+        if let Some(text) = file {
+            fs::write(store.join("rueca.toml"), text).unwrap();
+        }
+        let r = engine(&store, &root).with_rerank(settings.clone()).call("search_symbols", args.clone()).unwrap();
+        assert_eq!(r["results"], before["results"]);
+        let w = r["retrieval"]["warnings"][0].as_str().unwrap();
+        let sends =
+            format!("RUECA_RERANK_ENDPOINT would send each query and the text of its first candidates to {url}");
+        assert!(w.contains(&sends), "{w}");
+        assert!(w.contains("`[retrieval] allow_remote = true` in") && w.contains("rueca.toml"), "{w}");
+        assert!(!w.contains("token"), "{w}");
+        assert!(r["retrieval"].get("remote").is_none() && r["retrieval"].get("reranker").is_none());
+    }
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err(), "no connection was made");
 }
