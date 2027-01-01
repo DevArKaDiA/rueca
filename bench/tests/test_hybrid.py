@@ -19,7 +19,15 @@ from rueca_bench.arms.rueca import RuecaArm, RuecaConfig
 from rueca_bench.common import safe_name, write_json
 
 REPO = {"a/one.py": "def one():\n    return 1\n", "b/two.py": "def two():\n    return 2\n", "c/three.py": "def three():\n    return 3\n"}
-KNOBS = ("RUECA_BENCH_RUECA_MODE", "RUECA_BENCH_VECTOR_PRESET", "RUECA_FUSION_ALPHA", "RUECA_FUSION_N", "RUECA_FUSION_NORM")
+KNOBS = (
+    "RUECA_BENCH_RUECA_MODE",
+    "RUECA_BENCH_VECTOR_PRESET",
+    "RUECA_FUSION_ALPHA",
+    "RUECA_FUSION_N",
+    "RUECA_FUSION_NORM",
+    "RUECA_BENCH_RERANK",
+    "RUECA_BENCH_RERANK_K",
+)
 
 
 @pytest.fixture
@@ -27,6 +35,33 @@ def clean_env(monkeypatch):
     for k in KNOBS:
         monkeypatch.delenv(k, raising=False)
     return monkeypatch
+
+
+def test_the_reranker_is_its_own_run_directory_and_variables(clean_env):
+    """RFC 0007 §7.5: a reranked run is named by its K (and its model when
+    it is not the first reranker), told to the binary on every call; the
+    plain `rueca` arm stays the baseline whatever the variable says."""
+    assert RuecaConfig.from_env(mode="hybrid").rerank is None
+    assert "RUECA_RERANK" not in RuecaConfig("hybrid").env()
+    clean_env.setenv("RUECA_BENCH_RERANK", "1")
+    assert RuecaConfig.from_env().rerank is None and RuecaConfig.from_env().run_label() == "rueca"
+    hybrid = RuecaConfig.from_env(mode="hybrid")
+    assert hybrid.rerank == "qwen3-reranker-0.6b-q8" and hybrid.rerank_k == 50
+    assert hybrid.run_label() == "rueca-hybrid/qwen3-0.6b-q8-a0.5-n100-minmax-rr50"
+    env = hybrid.env()
+    assert (env["RUECA_RERANK"], env["RUECA_RERANK_K"], env["RUECA_RERANK_PRESET"]) == ("1", "50", "qwen3-reranker-0.6b-q8")
+    assert "reranked by qwen3-reranker-0.6b-q8 (K 50)" in hybrid.describe()
+    # The lexical ranking reranked is an arm of its own, with no vectors.
+    lexical = RuecaConfig.from_env(mode="lexical")
+    assert (lexical.arm_name, lexical.run_label(), lexical.embeds) == ("rueca-lexical", "rueca-lexical/rr50", False)
+    assert "RUECA_FUSION_ALPHA" not in lexical.env() and lexical.env()["RUECA_RERANK"] == "1"
+    # Another K, another model.
+    clean_env.setenv("RUECA_BENCH_RERANK", "custom:judge")
+    clean_env.setenv("RUECA_BENCH_RERANK_K", "20")
+    other = RuecaConfig.from_env(mode="hybrid")
+    assert other.tag().endswith("-rr20-custom_judge") and other.env()["RUECA_RERANK_PRESET"] == "custom:judge"
+    with pytest.raises(ValueError):
+        RuecaConfig("hybrid", rerank="x", rerank_k=0)
 
 
 @pytest.fixture

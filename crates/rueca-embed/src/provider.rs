@@ -54,6 +54,7 @@ pub fn is_remote_preset(name: &str) -> bool {
 /// The provider presets RFC 0007 §3.5 compared: name and role. Any other
 /// model of these providers works by name.
 pub const LISTED: &[(&str, Role)] = &[
+    ("remote:voyage/voyage-code-4", Role::Embedder),
     ("remote:voyage/voyage-code-3", Role::Embedder),
     ("remote:openai/text-embedding-3-large", Role::Embedder),
     ("remote:gemini/gemini-embedding-001", Role::Embedder),

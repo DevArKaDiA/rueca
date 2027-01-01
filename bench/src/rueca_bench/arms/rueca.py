@@ -42,6 +42,15 @@ others by vector key and scores them by the lexical-only rule, as it does
 for symbols still being embedded). The index is the complete one, so a
 masked run costs queries only; its outputs go to their own directory
 (`…-cov50` for 0.5).
+
+**The reranker stage** (RFC 0007 §7.5): `RUECA_BENCH_RERANK` = `1` (the
+first reranker, `qwen3-reranker-0.6b-q8`) or a reranker preset, and
+`RUECA_BENCH_RERANK_K` (default 50), turn the stage on for the arms named
+with their mode: `rueca-hybrid`, `rueca-semantic` and `rueca-lexical` (the
+lexical ranking reranked; without the variable it is `rueca`). Every call
+gets `RUECA_RERANK=1`, `RUECA_RERANK_PRESET` and `RUECA_RERANK_K`; the
+outputs go to `…-rr50` (`rueca-lexical/rr50`). The plain `rueca` arm
+ignores the variables: it is the baseline the reranked runs pair against.
 """
 
 from __future__ import annotations
@@ -244,6 +253,8 @@ NORMS = ("minmax", "theoretical")
 DEFAULT_ALPHA = 0.5
 DEFAULT_FUSION_N = 100
 DEFAULT_NORM = "minmax"
+DEFAULT_RERANKER = "qwen3-reranker-0.6b-q8"
+DEFAULT_RERANK_K = 50
 # Indexing with vectors embeds a repository's first commit from scratch.
 EMBED_INDEX_TIMEOUT = 7200.0
 
@@ -273,8 +284,13 @@ class RuecaConfig:
     norm: str = DEFAULT_NORM
     # Share of the vectors the queries may use (None: all of them).
     mask: float | None = None
+    # The reranker stage (RFC 0007 §7.5): a reranker preset, or None (off).
+    rerank: str | None = None
+    rerank_k: int = DEFAULT_RERANK_K
 
     def __post_init__(self) -> None:
+        if not 1 <= self.rerank_k <= 200:
+            raise ValueError(f"rerank K {self.rerank_k}: within 1..200")
         if self.mask is not None and not 0.0 <= self.mask < 1.0:
             raise ValueError(f"vector mask {self.mask}: a share in [0, 1)")
         if self.mask is not None and self.mode == "lexical":
@@ -289,10 +305,18 @@ class RuecaConfig:
     @classmethod
     def from_env(cls, mode: str | None = None) -> "RuecaConfig":
         env = os.environ.get
+        named = mode is not None
         mode = mode or env("RUECA_BENCH_RUECA_MODE") or "lexical"
         # A mask says nothing to the lexical arm, which runs next to it.
         mask = env("RUECA_BENCH_VECTOR_MASK") if mode != "lexical" else None
+        # The reranker applies to an arm named with its mode (`rueca-lexical`,
+        # `rueca-hybrid`, `rueca-semantic`); plain `rueca` stays the baseline.
+        rerank = env("RUECA_BENCH_RERANK") if named or mode != "lexical" else None
+        if rerank in ("1", "true", "on"):
+            rerank = DEFAULT_RERANKER
         return cls(
+            rerank=rerank or None,
+            rerank_k=int(env("RUECA_BENCH_RERANK_K") or DEFAULT_RERANK_K),
             mode=mode,
             preset=env("RUECA_BENCH_VECTOR_PRESET") or DEFAULT_PRESET,
             alpha=float(env("RUECA_FUSION_ALPHA") or DEFAULT_ALPHA),
@@ -307,37 +331,56 @@ class RuecaConfig:
 
     @property
     def arm_name(self) -> str:
-        return f"rueca-{self.mode}" if self.embeds else "rueca"
+        return f"rueca-{self.mode}" if self.embeds or self.rerank else "rueca"
+
+    def rerank_tag(self) -> str:
+        """`rr<K>` (and the preset when it is not the default one), or ""."""
+        if not self.rerank:
+            return ""
+        model = "" if self.rerank == DEFAULT_RERANKER else f"-{safe_name(self.rerank)}"
+        return f"rr{self.rerank_k}{model}"
 
     def tag(self) -> str:
+        if not self.embeds:
+            return self.rerank_tag()
         cov = "" if self.mask is None else f"-cov{self.mask * 100:g}"
-        return f"{safe_name(self.preset)}-a{self.alpha:g}-n{self.fusion_n}-{self.norm}{cov}"
+        rr = f"-{self.rerank_tag()}" if self.rerank else ""
+        return f"{safe_name(self.preset)}-a{self.alpha:g}-n{self.fusion_n}-{self.norm}{cov}{rr}"
 
     def run_label(self) -> str:
         """Directory of the outputs under `runs/<suite>/`: `rueca` (lexical,
-        as before) or `rueca-<mode>/<tag>`."""
-        return f"{self.arm_name}/{self.tag()}" if self.embeds else self.arm_name
+        as before), `rueca-<mode>/<tag>`, or `rueca-lexical/rr<K>` for the
+        lexical ranking reranked."""
+        return f"{self.arm_name}/{self.tag()}" if self.embeds or self.rerank else self.arm_name
 
     def env(self) -> dict[str, str]:
-        """Environment of every `rueca` call (empty for lexical)."""
-        if not self.embeds:
-            return {}
-        out = {
-            "RUECA_FUSION_ALPHA": f"{self.alpha:g}",
-            "RUECA_FUSION_N": str(self.fusion_n),
-            "RUECA_FUSION_NORM": self.norm,
-            "RUECA_VECTOR_DIR": str(rueca_vector_dir()),
-            "RUECA_MODEL_DIR": str(rueca_model_dir()),
-        }
-        if self.mask is not None:
-            out["RUECA_VECTOR_MASK"] = f"{self.mask:g}"
+        """Environment of every `rueca` call (empty for plain lexical)."""
+        out: dict[str, str] = {}
+        if self.embeds:
+            out = {
+                "RUECA_FUSION_ALPHA": f"{self.alpha:g}",
+                "RUECA_FUSION_N": str(self.fusion_n),
+                "RUECA_FUSION_NORM": self.norm,
+                "RUECA_VECTOR_DIR": str(rueca_vector_dir()),
+                "RUECA_MODEL_DIR": str(rueca_model_dir()),
+            }
+            if self.mask is not None:
+                out["RUECA_VECTOR_MASK"] = f"{self.mask:g}"
+        if self.rerank:
+            out |= {
+                "RUECA_RERANK": "1",
+                "RUECA_RERANK_PRESET": self.rerank,
+                "RUECA_RERANK_K": str(self.rerank_k),
+                "RUECA_MODEL_DIR": str(rueca_model_dir()),
+            }
         return out
 
     def describe(self) -> str:
+        rr = f", reranked by {self.rerank} (K {self.rerank_k})" if self.rerank else ""
         if not self.embeds:
-            return "mode lexical"
+            return f"mode lexical{rr}"
         cov = "" if self.mask is None else f", vectors masked to {self.mask * 100:g}%"
-        return f"mode {self.mode}, preset {self.preset}, alpha {self.alpha:g}, N {self.fusion_n}, {self.norm}{cov}"
+        return f"mode {self.mode}, preset {self.preset}, alpha {self.alpha:g}, N {self.fusion_n}, {self.norm}{cov}{rr}"
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -426,7 +469,7 @@ class RuecaArm(Arm):
             # produced each language's numbers.
             label = os.environ.get("RUECA_BIN_LABEL")
             self._bin_version = f"{ver} (binary sha256 {sha256_file(Path(self.bin))[:12]}, {self.contract} contract{', ' + label if label else ''}"
-        return self._bin_version + (f"; {self.config.describe()})" if self.config.embeds else ")")
+        return self._bin_version + (f"; {self.config.describe()})" if self.config.embeds or self.config.rerank else ")")
 
     def _store(self, key: str) -> Path:
         return CACHE / "rueca-store" / safe_name(key)
@@ -532,7 +575,7 @@ class RuecaArm(Arm):
 
     def _mode_args(self, args: dict[str, Any]) -> dict[str, Any]:
         """`mode` for a non-lexical setting; lexical requests stay as they were."""
-        return {**args, "mode": self.config.mode} if self.config.embeds else args
+        return {**args, "mode": self.config.mode} if self.config.embeds or self.config.rerank else args
 
     def _search(self, h: Handle, query: str, limit: int, text: bool = True) -> CallResult:
         args = self._mode_args({"query": query, "limit": min(limit, 200)})

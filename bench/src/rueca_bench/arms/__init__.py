@@ -12,7 +12,9 @@ from .vector import VectorArm, VectorConfig
 ARM_NAMES = ("grep", "cbm", "rueca")
 # Rueca with vectors (RFC 0007): `--arm rueca-hybrid`, or `--arm rueca` with
 # RUECA_BENCH_RUECA_MODE=hybrid|semantic (`canonical_arm`).
-RUECA_MODE_ARMS = ("rueca-hybrid", "rueca-semantic")
+# `rueca-lexical` is the lexical ranking with the reranker stage
+# (RUECA_BENCH_RERANK); without it, it is `rueca`.
+RUECA_MODE_ARMS = ("rueca-hybrid", "rueca-semantic", "rueca-lexical")
 # Localization-only arms (S1); named
 # explicitly (`--arm vector`), never part of `all`: embedding the corpus
 # costs hours on a laptop.
