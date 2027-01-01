@@ -15,8 +15,8 @@
 //!   with other weights, another pooling or a missing end-of-text token
 //!   fails it. A server that answers another width fails before that.
 //! - **The token budget.** The local tokenizer decides what a document's
-//!   budget keeps ([`Embedder::kept_text`]), and only that prefix of the
-//!   text is sent: the server never sees more than the local runtime
+//!   budget keeps ([`crate::Embedder::kept_text`]), and only that prefix of
+//!   the text is sent: the server never sees more than the local runtime
 //!   would embed.
 //!
 //! **Reranker endpoint** (`RUECA_RERANK_ENDPOINT`, `_MODEL`, `_KEY`): a

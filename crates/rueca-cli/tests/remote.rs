@@ -74,6 +74,10 @@ fn the_reranker_is_off_by_default_and_changes_nothing() {
             &[("RUECA_RERANK", "0")][..],
             &[("RUECA_RERANK_PRESET", "qwen3-reranker-0.6b-q8"), ("RUECA_RERANK_K", "20")],
             &[("RUECA_RERANK", "off"), ("RUECA_RERANK_PRESET", "nope")],
+            // Off, nothing of the stage is read: a wrong value is not even
+            // an error.
+            &[("RUECA_RERANK_K", "0")],
+            &[("RUECA_RERANK_ENDPOINT", "http://127.0.0.1:9")],
         ] {
             let out = search(&p.store, &p.root, env, &args);
             assert!(out.status.success(), "{}", stderr(&out));

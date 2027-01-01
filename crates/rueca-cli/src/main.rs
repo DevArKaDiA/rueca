@@ -75,6 +75,15 @@
 //! download or embed. `vectors gc` deletes the vector cache directories no
 //! snapshot uses: what a model switch leaves behind.
 //!
+//! Three things can send text out of the process, all off by default and
+//! all refused unless `[retrieval] allow_remote = true` is in the store's
+//! `rueca.toml` (RFC 0007 §18.6): an accelerator endpoint for `index
+//! --embed` (`RUECA_EMBED_ENDPOINT`), a reranker endpoint
+//! (`RUECA_RERANK_ENDPOINT`) and the `remote:<provider>/<model>` presets.
+//! The reranker stage of `search_symbols` (`RUECA_RERANK`, RFC 0007 §7.5)
+//! is off by default too, and is read by whatever answers queries: `mcp`,
+//! `query`, `serve`.
+//!
 //! Code mode (RFC 0009, experimental): `mcp --experimental-code-mode` (or
 //! `RUECA_EXPERIMENTAL_CODE_MODE=1`) also serves the `execute` and
 //! `describe_api` tools, and `query --experimental-code-mode` (or the same

@@ -150,8 +150,8 @@ pub(crate) fn apply_rerank(hits: &mut RankedNodes, scores: &[f32]) {
 
 impl Engine {
     /// How many candidates this engine reranks: `None` when the stage is
-    /// off. A setting that could not be read counts as on, so that the
-    /// answer can say why nothing was reranked.
+    /// off. A stage that is on with a setting out of range counts as on,
+    /// so that the answer can say why nothing was reranked.
     pub(crate) fn rerank_k(&self) -> Option<usize> {
         match &self.rerank {
             Ok(s) => s.on.then_some(s.k),
