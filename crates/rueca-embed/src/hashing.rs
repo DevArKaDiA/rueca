@@ -152,6 +152,19 @@ impl Embedder for HashingEmbedder {
         words(&input.text).len().min(self.meta.input_budget(input.kind)).max(1)
     }
 
+    /// Exactly the budget's words: the shortest prefix that holds them.
+    fn kept_text<'t>(&self, text: &'t str) -> &'t str {
+        let budget = self.meta.token_budget;
+        let all = words(text);
+        if all.len() <= budget {
+            return text;
+        }
+        crate::shortest_prefix(text, |prefix| {
+            let w = words(prefix);
+            w.len() > budget || (w.len() == budget && w[..] == all[..budget])
+        })
+    }
+
     fn embed(&self, inputs: &[EmbedInput]) -> Result<Vec<Vec<f32>>> {
         if self.meta.dims == 0 {
             return Err(Error::Invalid("hashing embedder with 0 dimensions".into()));

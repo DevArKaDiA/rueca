@@ -40,11 +40,14 @@ pub struct RerankSettings {
     /// The preset; `None` is the first reranker of the catalogue whose
     /// weights are in the cache.
     pub preset: Option<String>,
+    /// A reranker endpoint in place of local weights
+    /// (`RUECA_RERANK_ENDPOINT`, RFC 0007 §18.6); it needs `allow_remote`.
+    pub endpoint: Option<crate::EndpointConfig>,
 }
 
 impl Default for RerankSettings {
     fn default() -> Self {
-        RerankSettings { on: false, k: DEFAULT_RERANK_K, preset: None }
+        RerankSettings { on: false, k: DEFAULT_RERANK_K, preset: None, endpoint: None }
     }
 }
 
@@ -54,7 +57,9 @@ impl RerankSettings {
     /// # Errors
     ///
     /// [`Error::Invalid`] naming the variable or key: a candidate count
-    /// outside `1..=200`.
+    /// outside `1..=200`, an endpoint that is not fully declared
+    /// ([`crate::EndpointConfig::resolve`]), an endpoint together with a
+    /// preset variable.
     pub fn resolve(config: &RetrievalConfig, get: &dyn Fn(&str) -> Option<String>) -> Result<RerankSettings> {
         let var = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let in_range = |k: &usize| (1..=MAX_RERANK_K).contains(k);
@@ -76,11 +81,15 @@ impl RerankSettings {
                 EmbedEnv::Preset(p) => (true, Some(p)),
             },
         };
-        Ok(RerankSettings {
-            on,
-            k: k.unwrap_or(DEFAULT_RERANK_K),
-            preset: named.or_else(|| var(RERANK_PRESET_ENV)).or(file_preset),
-        })
+        let endpoint = crate::EndpointConfig::resolve(get, crate::endpoint::RERANK_ENDPOINT_ENV)?;
+        let env_preset = named.or_else(|| var(RERANK_PRESET_ENV));
+        if let (Some(p), Some(_)) = (&env_preset, &endpoint) {
+            return Err(Error::Invalid(format!(
+                "{} is set and `{p}` names a local reranker: choose the endpoint or the preset",
+                crate::endpoint::RERANK_ENDPOINT_ENV
+            )));
+        }
+        Ok(RerankSettings { on, k: k.unwrap_or(DEFAULT_RERANK_K), preset: env_preset.or(file_preset), endpoint })
     }
 
     /// [`RerankSettings::resolve`] from the process environment and
@@ -215,7 +224,7 @@ mod tests {
     fn settings_resolve_environment_over_file() {
         let none = RetrievalConfig::default();
         assert_eq!(RerankSettings::resolve(&none, &env_of(&[])).unwrap(), RerankSettings::default());
-        assert_eq!(RerankSettings::default(), RerankSettings { on: false, k: 50, preset: None });
+        assert_eq!(RerankSettings::default(), RerankSettings { on: false, k: 50, preset: None, endpoint: None });
         let file = RetrievalConfig {
             rerank: Some(true),
             rerank_k: Some(20),
@@ -223,10 +232,10 @@ mod tests {
             ..RetrievalConfig::default()
         };
         let from_file = RerankSettings::resolve(&file, &env_of(&[])).unwrap();
-        assert_eq!(from_file, RerankSettings { on: true, k: 20, preset: Some("custom:judge".into()) });
+        assert_eq!(from_file, RerankSettings { on: true, k: 20, preset: Some("custom:judge".into()), endpoint: None });
         let env = env_of(&[(RERANK_ENV, "0"), (RERANK_K_ENV, "30"), (RERANK_PRESET_ENV, "qwen3-reranker-0.6b-q8")]);
         let from_env = RerankSettings::resolve(&file, &env).unwrap();
-        assert_eq!(from_env, RerankSettings { on: false, k: 30, preset: Some("qwen3-reranker-0.6b-q8".into()) });
+        assert_eq!((from_env.on, from_env.k, from_env.preset.as_deref()), (false, 30, Some("qwen3-reranker-0.6b-q8")));
         // The preset variable alone does not turn the stage on.
         let only_preset = RerankSettings::resolve(&none, &env_of(&[(RERANK_PRESET_ENV, "x")])).unwrap();
         assert!(!only_preset.on);
@@ -240,6 +249,18 @@ mod tests {
             let e = RerankSettings::resolve(&none, &env_of(&[(RERANK_K_ENV, bad)])).unwrap_err().to_string();
             assert!(e.contains("RUECA_RERANK_K") && e.contains("1..=200"), "{e}");
         }
+        // An endpoint replaces the local weights; a file's preset gives
+        // way to it, a preset variable next to it is a contradiction.
+        let url = crate::endpoint::RERANK_ENDPOINT_ENV;
+        let model = crate::endpoint::RERANK_ENDPOINT_MODEL_ENV;
+        let served = env_of(&[(RERANK_ENV, "1"), (url, "http://gpu:8080"), (model, "bge-reranker")]);
+        let s = RerankSettings::resolve(&file, &served).unwrap();
+        assert_eq!(s.endpoint.as_ref().map(|e| e.model.as_str()), Some("bge-reranker"));
+        let both = env_of(&[(url, "http://gpu:8080"), (model, "m"), (RERANK_PRESET_ENV, "qwen3-reranker-0.6b-q8")]);
+        let e = RerankSettings::resolve(&none, &both).unwrap_err().to_string();
+        assert!(e.contains("RUECA_RERANK_ENDPOINT is set and `qwen3-reranker-0.6b-q8` names a local reranker"), "{e}");
+        let e = RerankSettings::resolve(&none, &env_of(&[(url, "http://gpu:8080")])).unwrap_err().to_string();
+        assert!(e.contains("RUECA_RERANK_ENDPOINT is set without RUECA_RERANK_ENDPOINT_MODEL"), "{e}");
         let bad_file = RetrievalConfig { rerank_k: Some(0), ..RetrievalConfig::default() };
         let e = RerankSettings::resolve(&bad_file, &env_of(&[])).unwrap_err().to_string();
         assert!(e.contains("[retrieval] rerank_k"), "{e}");

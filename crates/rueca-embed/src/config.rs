@@ -18,6 +18,7 @@
 //! rerank = false             # the reranker stage (RFC 0007 §7.5)
 //! rerank_k = 50              # candidates the reranker scores
 //! rerank_preset = "qwen3-reranker-0.6b-q8"
+//! allow_remote = false       # code and queries may leave the process
 //! ```
 //!
 //! Every key is optional. Command-line arguments and environment variables
@@ -30,6 +31,15 @@
 //! ([`crate::rerank`]), and the experiment knobs `RUECA_FUSION_ALPHA`, `RUECA_FUSION_N`,
 //! `RUECA_FUSION_NORM`) take precedence over the file, and the file over
 //! the built-in defaults.
+//!
+//! **`allow_remote`** (RFC 0007 §3.5, §18.6) is the one switch for
+//! everything that sends code or a query out of the process: an
+//! accelerator endpoint (`RUECA_EMBED_ENDPOINT`), a reranker endpoint
+//! (`RUECA_RERANK_ENDPOINT`) and the `remote:` provider presets. It is
+//! `false` unless this file says otherwise, and no environment variable
+//! sets it: a URL in the environment never sends code out by itself.
+//! `rueca-org.toml` takes the same key for the organization it describes,
+//! where it wins over the store's ([`remote_gate`]).
 //!
 //! The file **never enables embedding** by itself: `rueca index` embeds
 //! only with `--embed[=PRESET]` or `RUECA_EMBED` set (RFC 0007 §8.3); the
@@ -85,6 +95,9 @@ pub struct RetrievalConfig {
     /// Reranker preset (default: the first reranker whose weights are in
     /// the cache).
     pub rerank_preset: Option<String>,
+    /// Whether code and queries may leave the process: endpoints and
+    /// `remote:` presets (default false).
+    pub allow_remote: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -124,6 +137,47 @@ impl RetrievalConfig {
     pub fn preset_or_default<'a>(&'a self, explicit: Option<&'a str>) -> &'a str {
         explicit.or_else(|| self.embed_preset()).unwrap_or(crate::DEFAULT_PRESET)
     }
+}
+
+impl RetrievalConfig {
+    /// Whether code and queries may leave the process (`allow_remote`,
+    /// default `false`).
+    #[must_use]
+    pub fn remote_allowed(&self) -> bool {
+        self.allow_remote.unwrap_or(false)
+    }
+}
+
+/// What sends something out of the process, for [`remote_gate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteUse<'a> {
+    /// The variable or setting that asks for it (`RUECA_EMBED_ENDPOINT`,
+    /// `--embed=remote:voyage/voyage-code-3`).
+    pub asked_by: &'a str,
+    /// What leaves, and where to (`the text of every embedded symbol to
+    /// http://gpu-box:8080`).
+    pub sends: &'a str,
+    /// The file whose `[retrieval] allow_remote` decides
+    /// (`<store>/rueca.toml`, or the organization file).
+    pub file: &'a str,
+}
+
+/// Refuses a use of an endpoint or a provider unless `allowed`
+/// (`[retrieval] allow_remote`, default `false`).
+///
+/// # Errors
+///
+/// [`Error::RemoteNotAllowed`], naming what asked, what would leave and
+/// the key that allows it.
+pub fn remote_gate(allowed: bool, what: RemoteUse<'_>) -> Result<()> {
+    if allowed {
+        return Ok(());
+    }
+    Err(Error::RemoteNotAllowed(format!(
+        "{} would send {}, and `allow_remote` is false: nothing was sent. To allow it, set \
+         `[retrieval] allow_remote = true` in {}; to keep everything on this machine, unset {}",
+        what.asked_by, what.sends, what.file, what.asked_by
+    )))
 }
 
 /// Environment variable that enables embedding in `rueca index`:
@@ -222,6 +276,28 @@ mod tests {
         assert_eq!(tuned.normalization.as_deref(), Some("theoretical"));
         std::fs::write(dir.path().join(CONFIG_FILE), "[retrieval]\nbogus = 1\n").unwrap();
         assert!(RetrievalConfig::load(dir.path()).is_err());
+    }
+
+    /// `allow_remote` is false unless the file says so, and the refusal
+    /// names what asked, what would leave and the key.
+    #[test]
+    fn remote_needs_allow_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!RetrievalConfig::load(dir.path()).unwrap().remote_allowed());
+        std::fs::write(dir.path().join(CONFIG_FILE), "[retrieval]\nallow_remote = true\n").unwrap();
+        assert!(RetrievalConfig::load(dir.path()).unwrap().remote_allowed());
+        let what = RemoteUse {
+            asked_by: "RUECA_EMBED_ENDPOINT",
+            sends: "the text of every embedded symbol to http://gpu:8080",
+            file: "/store/rueca.toml",
+        };
+        assert!(remote_gate(true, what).is_ok());
+        let e = remote_gate(false, what).unwrap_err();
+        assert!(matches!(e, Error::RemoteNotAllowed(_)));
+        let e = e.to_string();
+        assert!(e.starts_with("RUECA_EMBED_ENDPOINT would send the text of every embedded symbol to http://gpu:8080"));
+        assert!(e.contains("`[retrieval] allow_remote = true` in /store/rueca.toml"), "{e}");
+        assert!(e.contains("nothing was sent") && e.ends_with("unset RUECA_EMBED_ENDPOINT"), "{e}");
     }
 
     #[test]

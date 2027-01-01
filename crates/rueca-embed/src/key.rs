@@ -112,6 +112,32 @@ impl EmbedKey {
         )
     }
 
+    /// Hashes the stable inputs of a provider preset (RFC 0007 §3.5):
+    /// provider, model, API version and output width replace the file hash
+    /// (a provider's output depends on the width it is asked for). Its
+    /// domain differs from [`EmbedKey::new`]'s, so it never equals the key
+    /// of a local model.
+    #[must_use]
+    pub fn remote(
+        provider: &str,
+        model: &str,
+        version: &str,
+        dims: usize,
+        text_builder_version: u32,
+        token_budget: usize,
+    ) -> Self {
+        Self(
+            KeyHasher::new("rueca-embed/embed-key/remote/v1")
+                .field(1, provider.as_bytes())
+                .field(2, model.as_bytes())
+                .field(3, version.as_bytes())
+                .field(4, &(dims as u64).to_le_bytes())
+                .field(5, &text_builder_version.to_le_bytes())
+                .field(6, &(token_budget as u64).to_le_bytes())
+                .finish(),
+        )
+    }
+
     /// The digest.
     #[must_use]
     pub fn digest(&self) -> &Digest {
@@ -233,6 +259,11 @@ pub enum Backend {
     Cuda,
     /// A GPU through Vulkan (source builds only).
     Vulkan,
+    /// An OpenAI-compatible server holding the preset's weights
+    /// (`RUECA_EMBED_ENDPOINT`, RFC 0007 §18.6).
+    Endpoint,
+    /// A provider's API (a `remote:` preset).
+    Remote,
 }
 
 impl Backend {
@@ -244,6 +275,8 @@ impl Backend {
             Backend::Cpu => "cpu",
             Backend::Cuda => "cuda",
             Backend::Vulkan => "vulkan",
+            Backend::Endpoint => "endpoint",
+            Backend::Remote => "remote",
         }
     }
 }

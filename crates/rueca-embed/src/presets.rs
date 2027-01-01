@@ -120,6 +120,9 @@ pub enum Pooling {
     Cls,
     /// The mean over tokens.
     Mean,
+    /// Whatever a provider's API does (`remote:` presets): not a pooling
+    /// a local file can declare.
+    Provider,
 }
 
 impl Pooling {
@@ -130,6 +133,7 @@ impl Pooling {
             Self::Last => "last",
             Self::Cls => "cls",
             Self::Mean => "mean",
+            Self::Provider => "provider",
         }
     }
 

@@ -71,6 +71,8 @@ fn pooling_type(pooling: Pooling) -> LlamaPoolingType {
         Pooling::Last => LlamaPoolingType::Last,
         Pooling::Cls => LlamaPoolingType::Cls,
         Pooling::Mean => LlamaPoolingType::Mean,
+        // No local preset has it; the file's own pooling would apply.
+        Pooling::Provider => LlamaPoolingType::Unspecified,
     }
 }
 
@@ -191,6 +193,29 @@ impl Embedder for LlamaEmbedder {
 
     fn token_count(&self, input: &EmbedInput) -> usize {
         self.tokens(&self.text_of(input), input.kind).len()
+    }
+
+    /// Exact when the kept tokens spell a prefix of the text (BPE
+    /// vocabularies); else the default search (WordPiece lower-cases).
+    fn kept_text<'t>(&self, text: &'t str) -> &'t str {
+        let full = format!("{}{text}", self.document_prefix);
+        let tokens = self.model.vocab().tokenize(full.as_bytes(), false, false);
+        let specials = usize::from(self.bos.is_some()) + usize::from(self.eos.is_some());
+        let keep = self.meta.token_budget.saturating_sub(specials);
+        if tokens.len() <= keep {
+            return text;
+        }
+        let spelled = self.model.vocab().detokenize(&tokens[..keep], false, false);
+        let skip = self.document_prefix.len();
+        if full.as_bytes().starts_with(&spelled) && spelled.len() >= skip {
+            let mut end = spelled.len() - skip;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            return &text[..end];
+        }
+        let budget = self.meta.token_budget;
+        crate::shortest_prefix(text, |prefix| self.token_count(&EmbedInput::document(prefix)) >= budget)
     }
 
     fn embed(&self, inputs: &[EmbedInput]) -> Result<Vec<Vec<f32>>> {

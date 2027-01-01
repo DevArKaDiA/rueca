@@ -76,6 +76,38 @@ pub enum Error {
     /// An argument is out of range or inconsistent.
     #[error("invalid argument: {0}")]
     Invalid(String),
+    /// An endpoint or a provider failed, or answered something unusable.
+    #[error("{target}: {message}")]
+    Remote {
+        /// Which server.
+        target: String,
+        /// What happened.
+        message: String,
+    },
+    /// An endpoint does not serve the weights of the preset (RFC 0007
+    /// §18.6).
+    #[error(
+        "the endpoint {endpoint} (model `{model}`) does not serve the weights of `{preset}`: its vectors of \
+         {texts} probe texts have a mean cosine of {cosine:.4} with the local model's, below {min}. Other \
+         weights, another pooling or a missing end-of-text token give this; nothing was embedded"
+    )]
+    Probe {
+        /// Scheme, host and port of the endpoint.
+        endpoint: String,
+        /// The model name it was asked for.
+        model: String,
+        /// The preset it stands in for.
+        preset: String,
+        /// Mean cosine measured.
+        cosine: f32,
+        /// The minimum.
+        min: f32,
+        /// Probe texts compared.
+        texts: usize,
+    },
+    /// Code or a query would leave the process without `allow_remote`.
+    #[error("{0}")]
+    RemoteNotAllowed(String),
     /// The crate was built without the `embeddings` feature.
     #[error(
         "this build has no embedding runtime (feature `embeddings` is off); \
