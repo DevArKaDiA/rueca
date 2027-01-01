@@ -296,6 +296,7 @@
 compile_error!("rueca-segment format v2 reads little-endian arrays zero-copy; big-endian hosts are unsupported");
 
 mod bundle;
+pub mod canonical;
 mod contracts;
 mod graph;
 mod lock;
@@ -737,6 +738,41 @@ impl Segment {
     /// Full content of a file, from the content packs.
     pub fn content(&self, file: FileId) -> Result<Vec<u8>> {
         self.inner.content(file)
+    }
+    /// The canonical text of each node ([`canonical::canonical_text`], the
+    /// text its vector embeds) cut to `max_tokens × 4` characters, read
+    /// from the content packs once per file; a type lists its members
+    /// (`DEFINES` children). A node without a file gets its header line.
+    ///
+    /// # Errors
+    ///
+    /// A content pack that cannot be read.
+    pub fn canonical_texts(&self, nodes: &[NodeId], max_tokens: usize) -> Result<Vec<String>> {
+        let mut by_file: std::collections::BTreeMap<FileId, Vec<usize>> = std::collections::BTreeMap::new();
+        let mut out = vec![String::new(); nodes.len()];
+        for (i, &n) in nodes.iter().enumerate() {
+            match self.nodes().get(n as usize).and_then(|nd| nd.file) {
+                Some(f) => by_file.entry(f).or_default().push(i),
+                None => out[i] = canonical::canonical_text(self.node(n), "", &[], &[], max_tokens),
+            }
+        }
+        for (file, idx) in by_file {
+            let content = self.content(file)?;
+            let path = &self.file(file).path;
+            for i in idx {
+                let members = self.members_of(nodes[i]);
+                let refs: Vec<&Node> = members.iter().map(|&m| self.node(m)).collect();
+                out[i] = canonical::canonical_text(self.node(nodes[i]), path, &content, &refs, max_tokens);
+            }
+        }
+        Ok(out)
+    }
+    /// The members a type's canonical text lists: its `DEFINES` children.
+    fn members_of(&self, node: NodeId) -> Vec<NodeId> {
+        if canonical::unit_kind(self.node(node).label) != Some(canonical::UnitKind::Type) {
+            return Vec::new();
+        }
+        self.out_edges(node, Some(EdgeKind::Defines)).into_iter().map(|e| e.other).filter(|&m| m != node).collect()
     }
     /// The query-independent prior of every node (index = node id), the
     /// factor `search_symbols` multiplies BM25 by (crate docs, *Symbol

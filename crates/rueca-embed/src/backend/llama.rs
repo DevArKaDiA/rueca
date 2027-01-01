@@ -31,15 +31,15 @@ pub const RUNTIME: &str = "llama.cpp";
 pub const RUNTIME_VERSION: &str = "llama-cpp-2 0.1.161 (llama.cpp 0.6.0, d81235049384)";
 
 /// Sequences per batch (llama.cpp's `LLAMA_MAX_SEQ`).
-const MAX_SEQS: usize = 256;
+pub(super) const MAX_SEQS: usize = 256;
 /// Layers offloaded on a GPU backend: all of them.
-const ALL_LAYERS: u32 = 999;
+pub(super) const ALL_LAYERS: u32 = 999;
 
 static BACKEND: OnceLock<std::result::Result<LlamaBackend, String>> = OnceLock::new();
 
 /// The process-wide llama.cpp backend, initialized once, logging through
 /// `tracing` (visible with `-v`).
-fn backend() -> Result<&'static LlamaBackend> {
+pub(super) fn backend() -> Result<&'static LlamaBackend> {
     let b = BACKEND.get_or_init(|| {
         send_logs_to_tracing(LogOptions::default());
         LlamaBackend::init().map_err(|e| e.to_string())
@@ -47,7 +47,7 @@ fn backend() -> Result<&'static LlamaBackend> {
     b.as_ref().map_err(|e| Error::Runtime(e.clone()))
 }
 
-fn runtime<E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> Error + '_ {
+pub(super) fn runtime<E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> Error + '_ {
     move |e| Error::Runtime(format!("{what}: {e}"))
 }
 
@@ -71,6 +71,8 @@ fn pooling_type(pooling: Pooling) -> LlamaPoolingType {
         Pooling::Last => LlamaPoolingType::Last,
         Pooling::Cls => LlamaPoolingType::Cls,
         Pooling::Mean => LlamaPoolingType::Mean,
+        // No local preset has it; the file's own pooling would apply.
+        Pooling::Provider => LlamaPoolingType::Unspecified,
     }
 }
 
@@ -193,6 +195,29 @@ impl Embedder for LlamaEmbedder {
         self.tokens(&self.text_of(input), input.kind).len()
     }
 
+    /// Exact when the kept tokens spell a prefix of the text (BPE
+    /// vocabularies); else the default search (WordPiece lower-cases).
+    fn kept_text<'t>(&self, text: &'t str) -> &'t str {
+        let full = format!("{}{text}", self.document_prefix);
+        let tokens = self.model.vocab().tokenize(full.as_bytes(), false, false);
+        let specials = usize::from(self.bos.is_some()) + usize::from(self.eos.is_some());
+        let keep = self.meta.token_budget.saturating_sub(specials);
+        if tokens.len() <= keep {
+            return text;
+        }
+        let spelled = self.model.vocab().detokenize(&tokens[..keep], false, false);
+        let skip = self.document_prefix.len();
+        if full.as_bytes().starts_with(&spelled) && spelled.len() >= skip {
+            let mut end = spelled.len() - skip;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            return &text[..end];
+        }
+        let budget = self.meta.token_budget;
+        crate::shortest_prefix(text, |prefix| self.token_count(&EmbedInput::document(prefix)) >= budget)
+    }
+
     fn embed(&self, inputs: &[EmbedInput]) -> Result<Vec<Vec<f32>>> {
         if inputs.is_empty() {
             return Ok(Vec::new());
@@ -253,7 +278,7 @@ fn use_gpu(opts: &EmbedOptions, backend: &LlamaBackend) -> Result<bool> {
     Ok(gpu)
 }
 
-fn backend_kind(gpu: bool) -> Backend {
+pub(super) fn backend_kind(gpu: bool) -> Backend {
     if gpu { crate::budget::built_gpu().unwrap_or(Backend::Metal) } else { Backend::Cpu }
 }
 
@@ -263,6 +288,6 @@ fn backend_kind(gpu: bool) -> Backend {
 /// Pro), physical cores elsewhere, and never more than the affinity mask
 /// or the container's CPU quota allow. Callers that embed in bulk pass
 /// their own count, with a reserve (RFC 0007 §18.3).
-fn default_threads() -> usize {
+pub(super) fn default_threads() -> usize {
     crate::budget::Cores::detect().usable()
 }

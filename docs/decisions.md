@@ -3,6 +3,7 @@
 <details>
 <summary>Contents</summary>
 
+- [2027-01-01 — Semantic search, PR C: an opt-in reranker that does not pass its gate, endpoints behind a weights probe, the allow_remote switch (RFC 0007 §18)](#2027-01-01--semantic-search-pr-c-an-opt-in-reranker-that-does-not-pass-its-gate-endpoints-behind-a-weights-probe-the-allow_remote-switch-rfc-0007-18)
 - [2027-01-01 — Semantic search: the encoder conversions are published; their presets are available (RFC 0007 §18.5)](#2027-01-01--semantic-search-the-encoder-conversions-are-published-their-presets-are-available-rfc-0007-185)
 - [2026-12-31 — Semantic search, PR B: the model registry, switching without a lexical gap, what partial coverage costs (RFC 0007 §18)](#2026-12-31--semantic-search-pr-b-the-model-registry-switching-without-a-lexical-gap-what-partial-coverage-costs-rfc-0007-18)
 - [2026-12-30 — PHP: Laravel routes land on their controller methods](#2026-12-30--php-laravel-routes-land-on-their-controller-methods)
@@ -79,6 +80,206 @@
 - [2026-10-20 — Open source, vendor-neutral](#2026-10-20--open-source-vendor-neutral)
 
 </details>
+
+## 2027-01-01 — Semantic search, PR C: an opt-in reranker that does not pass its gate, endpoints behind a weights probe, the allow_remote switch (RFC 0007 §18)
+
+PR C of RFC 0007 §18.9 is implemented: the reranker stage of
+`search_symbols`, an accelerator endpoint that embeds in place of the
+local runtime once a probe showed it holds the same weights, a reranker
+endpoint, the provider presets, and `allow_remote`, the one switch
+without which none of them sends anything out. This entry records what
+was measured and what was decided on the way. RFC 0007 §18.13 has the
+same numbers next to the design.
+
+**Host of every number below.** Apple M4 Pro, 10 performance and 4
+efficiency cores, 48 GB, macOS 26.4.1; a release build. Quality is the S1
+calibration split (193 instances with gold, 167 with function gold, 14
+language families), File Acc@5 / Function Acc@10, with the default
+embedder (`qwen3-0.6b-q8`, hybrid at α 0.5, N 100, min-max). Reproduce
+with `bench/README.md`, *The reranker stage*; the report is in
+`docs/bench/rerank-calibration.json`.
+
+**Measured: what `qwen3-reranker-0.6b-q8` gives.** The same ranking with
+and without its first K candidates reranked, paired per instance
+(difference and 95% interval, 10,000 bootstrap resamples):
+
+| Ranking | issue text (`raw`) | against the same ranking without it | keywords (`kw`) | against the same ranking without it |
+|---|---:|---|---:|---|
+| Rueca lexical | 77.7 / 64.1 | — | 75.1 / 52.7 | — |
+| lexical, reranked (K 50) | 79.8 / 66.5 | File +2.1 (−1.0 … +5.2), Function **+2.4 (+0.6 … +4.8)** | 76.7 / 55.1 | File +1.6 (−2.6 … +5.7), Function +2.4 (−3.0 … +7.8) |
+| hybrid `qwen3-0.6b-q8` | 82.9 / 70.1 | — | 75.6 / 55.1 | — |
+| hybrid, reranked (K 50) | 83.4 / 70.1 | File +0.5 (−2.1 … +3.1), Function +0.0 (−3.0 … +3.0) | 74.1 / 56.9 | File −1.6 (−4.7 … +2.1), Function +1.8 (−1.8 … +5.4) |
+| hybrid, reranked (K 20) | 83.4 / 70.7 | File +0.5 (−1.0 … +2.6), Function +0.6 (−1.2 … +3.0) | 75.1 / 56.9 | File −0.5 (−3.1 … +2.1), Function +1.8 (−0.6 … +4.8) |
+
+193 instances, 167 with function gold; no query failed. The baselines are
+this code's runs of the same split and equal the ones of 2026-12-31 to
+the decimal.
+
+- **Over hybrid search it adds nothing that can be told from zero.** On
+  the issue text, File Acc@5 moves by one instance and Function Acc@10
+  by none. On keywords it trades files for functions: three instances
+  fewer find their file, three more find their function.
+- **It moves the right symbol down inside the first ten.** Mean
+  reciprocal rank on the issue text falls from 70.1 to 67.2 for files
+  and from 46.6 to 43.6 for functions, while the share found within the
+  cut-off stays. The fused ranking orders its first results better than
+  this reranker does.
+- **Over the lexical ranking it helps**: Function Acc@10 +2.4 on the
+  issue text, an interval that excludes zero. It is still below hybrid
+  search without a reranker (79.8 / 66.5 against 82.9 / 70.1), and
+  embedding is paid once per symbol while reranking is paid on every
+  question.
+- **K = 20 is no worse than K = 50** and costs less than half
+  (*latency*, below). The default stays 50, the value RFC 0007 §7.5
+  recorded; a deployer of this model has a reason to lower it.
+- This is the result Qwen's own table predicted (RFC 0007 §7.5: the 0.6B
+  reranker scores below the 0.6B embedder alone on MTEB-Code). The
+  models §7.5 wanted measured first, `qwen3-reranker-4b-q4` and
+  `mxbai-rerank-large-v2`, were **not measured**: no conversion of either
+  exists, and the 4B's source weights did not fit the disk of this
+  machine.
+
+**Decided: the gate of RFC 0007 §7.5 does not hold; the project does not
+recommend turning the reranker on.** The gate asks for pooled Function
+Acc@10 +3 points over the same pipeline and File Acc@5 down by no more
+than one instance (0.52 points here).
+
+| Pipeline | Function Acc@10 (needs ≥ +3.0) | File Acc@5 (needs ≥ −0.52) | Gate |
+|---|---:|---:|---|
+| hybrid, issue text, K 50 | +0.0 | +0.5 | no |
+| hybrid, keywords, K 50 | +1.8 | −1.6 | no |
+| hybrid, issue text, K 20 | +0.6 | +0.5 | no |
+| hybrid, keywords, K 20 | +1.8 | −0.5 | no |
+| lexical, issue text, K 50 | +2.4 | +2.1 | no |
+
+The stage ships anyway, off by default in every mode (RFC 0007 §18.7:
+the gate decides what the project recommends, not what a deployer may
+enable), and the preset's tier is `measured`: the rows are published,
+and no floor applies to it. A deployer with a stronger reranker (a
+converted 4B as a custom model, or an endpoint) has the stage to plug it
+into.
+
+**Measured: what a reranked call costs.** `search_symbols` on a warm
+`rueca mcp`, one call at a time, a repository of 1,277 symbols, the
+stage off and on (`bench/scripts/rerank_latency.py`):
+
+| Reranker runs on | K | hybrid, stage off p50 / p95 | hybrid, reranked p50 / p95 / max | lexical, reranked p50 / p95 |
+|---|---:|---:|---:|---:|
+| CPU, 4 threads (**the default**) | 50 | 65 / 80 ms | **9.4 / 12.6** / 13.9 s | 12.3 / 15.2 s |
+| CPU, 9 threads (`RUECA_EMBED_QUERY_THREADS=9`) | 50 | 41 / 43 ms | 4.5 / 5.7 / 5.8 s | 5.6 / 7.2 s |
+| CPU, 4 threads | 20 | 59 / 64 ms | 3.5 / 4.7 / 5.3 s | 4.6 / 6.0 s |
+| Metal (`RUECA_EMBED_QUERY_BACKEND=auto`) | 50 | 44 / 46 ms | 1.5 / 1.9 / 2.0 s | 1.9 / 2.3 s |
+
+30 calls per mode in the first row, 20 in the others; none ran while
+macOS held the server in its background band.
+
+- **A reranked call on the default CPU budget takes about 10 s**, 150
+  times the 65 ms of a hybrid call. That is the price of reading 50
+  candidates of up to 256 tokens with a 0.6B model, and the range RFC
+  0007 §7.5 estimated.
+- The stage runs on the query budget (RFC 0007 §18.3), so a deployer
+  buys it back with the same two knobs: more query threads halve it, a
+  GPU makes it 1.5 s. Nothing of it runs unless the stage is on.
+- Reranking the lexical ranking costs about a third more than reranking
+  the hybrid one at the same K *(why was not investigated; the lexical
+  ranking's first candidates may be longer texts)*.
+- A call that reranks does not check its deadline until the stage ends.
+  Service mode, where calls have one, is PR D's.
+
+**Decided: the stage is the deployer's; the tool takes no `rerank`
+argument.** RFC 0007 §7.5 and §8.1 had one. A reranked call costs
+seconds of CPU, and an argument would let any caller spend them on a
+shared server. `RUECA_RERANK` (or `[retrieval] rerank`) turns the stage
+on for the process. The tool's schema is unchanged, and so are the MCP
+golden transcripts.
+
+**Verified: with the stage off, answers are byte-equal to `main`.**
+
+- 202 `rueca query` calls against the same two stores with the binary of
+  `main` (df3fb91) and this one: the same bytes on stdout and the same
+  exit status in every call. 60 answered `hybrid`, 56 `lexical`, 20
+  `semantic`; the rest are verbose and text renderings, pages, filters,
+  the error of an explicit `hybrid` without vectors, `search_code`,
+  `get_file_outline` and `list_repositories`.
+- `tools/list` over `rueca mcp` is the same bytes from both binaries.
+- The MCP golden transcripts pass unchanged (`cargo test -p rueca-mcp`).
+- Off, no other reranker setting is read: a stale `RUECA_RERANK_K=0` or
+  `RUECA_RERANK_ENDPOINT` cannot change an answer
+  (`the_reranker_is_off_by_default_and_changes_nothing`).
+
+**Decided: `allow_remote` is one switch, set only in a file, needed
+everywhere.** RFC 0007 §3.5 let a repository outside an organization opt
+in by naming a remote preset, and §18.6 asked for the key inside an
+organization or a service deployment.
+
+- As built, an accelerator endpoint, a reranker endpoint and a provider
+  preset are all refused unless `[retrieval] allow_remote = true` is in
+  the store's `rueca.toml`. For `rueca index --org` the organization
+  file's key decides, whatever the store says.
+- No environment variable sets it. Every other retrieval setting has
+  one; this one decides whether source code leaves the machine, and a
+  URL or an API key left in a shell profile must not be enough.
+- The refusal names the variable that asked, what would leave and where
+  to, and the file and key that allow it; it comes before anything is
+  read, published or requested. Tokens and keys are never printed.
+- The organization's key is not recorded in its generation, as the
+  branch did: a process that answers queries reads the store's key. One
+  deployer owns a store; per-caller policy stays with RFC 0001 §13.
+
+**Decided: provider presets stay the documented exception, and every
+answer that uses one says so** (RFC 0007 §18.10, question 2). A provider
+has no local weights, so the query is embedded by the provider.
+`retrieval.remote` holds `"query"` in those answers and `"rerank"` when
+an endpoint or a provider reranked; it is absent otherwise, including
+with an accelerator endpoint, which only ever receives documents while
+indexing. `rueca index` warns when it starts embedding with a provider.
+
+**Verified: the probe tells the preset's weights from another model's.**
+
+| Server | Preset | Mean cosine over the 8 probe texts | Outcome |
+|---|---|---:|---|
+| `rueca embed` serving `minilm-l6-22m` | `minilm-l6-22m` | passes (≥ 0.99) | embeds the repository |
+| `rueca embed` serving `granite-small-47m` (another model, the same 384 dimensions) | `minilm-l6-22m` | 0.007 | refused, nothing embedded |
+| llama-server b13893, `--embedding --pooling last`, the `qwen3-0.6b-q8` file, Metal | `qwen3-0.6b-q8` | 1.0000 | embeds 1,277 symbols in 36 s |
+| a fake serving the local vectors mixed 0.05 / 0.4 with their mirror image | the hashing test model | 0.99 … 1 / below 0.99 | accepted / refused |
+
+- With llama-server's vectors, 12 semantic questions rank the same
+  symbols in the same order as with locally embedded ones, scores within
+  0.002. The end-of-text token RFC 0007 §4.4 worried about is appended
+  by that server.
+- A server that answers another width is refused before a cosine is
+  computed. The first two rows are a test
+  (`the_probe_tells_the_presets_weights_from_another_models`, behind
+  `RUECA_EMBED_TESTS=1`); the last is always run.
+- **Not verified**: vLLM and TEI as embedding servers, and an endpoint
+  under load (rate limits, timeouts beyond the retry policy).
+
+**Verified: llama-server accepts the reranker endpoint's request.**
+`POST /v1/rerank` with `model`, `query`, `documents`, `top_n` is answered
+with `results` of `relevance_score` (llama.cpp b13893, `--reranking`,
+the Qwen3-Reranker file). Its order is the server's own: it applies its
+prompt and no 256-token cut, and on 8 questions it shared 65% of the
+local preset's first five. **TEI was not run**; its documented `/rerank`
+takes `texts` instead of `documents`, so it is not expected to accept
+this request *(unverified)*, and vLLM is *(unverified)* too.
+
+**Not measured here.**
+
+- Any provider. No request was sent to Voyage, OpenAI, Gemini or Cohere:
+  the clients are checked against local fakes of each API (request
+  shape, authentication header, batching, retries, normalization). Their
+  tier is `unmeasured`.
+- The Vulkan backend on a GPU (RFC 0007 §18.10, question 7). This
+  machine has Apple Metal only and no Vulkan SDK; the `vulkan` Cargo
+  feature was not compiled here. It stays a source-build feature with no
+  CI job, unverified.
+- The gated split, which stays untouched for the default's gates, and a
+  reranker instruction other than the question-shaped one (the phase 0
+  sweep measured embedders only).
+- `cargo test --workspace` in one run: this machine's disk cannot hold
+  the build. The crates this change touches were run one at a time
+  (`rueca-embed`, `rueca-segment`, `rueca-index`, `rueca-query`,
+  `rueca-mcp` and eight test targets of `rueca`); CI runs the workspace.
 
 ## 2027-01-01 — Semantic search: the encoder conversions are published; their presets are available (RFC 0007 §18.5)
 

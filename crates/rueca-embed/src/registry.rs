@@ -519,6 +519,16 @@ impl Catalogue {
         }
         Ok(p)
     }
+
+    /// Finds a reranker by name.
+    ///
+    /// # Errors
+    ///
+    /// As [`Catalogue::get`], or [`Error::Invalid`] for an entry of
+    /// another role.
+    pub fn reranker(&self, name: &str) -> Result<&'static Preset> {
+        crate::rerank::as_reranker(self.get(name)?)
+    }
 }
 
 static CATALOGUE: OnceLock<std::result::Result<Catalogue, String>> = OnceLock::new();

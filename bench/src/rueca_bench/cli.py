@@ -1,7 +1,7 @@
 """rueca-bench command line.
 
   rueca-bench setup  [--select] [--skip-s3] [--lang FAMILY ...]
-  rueca-bench run    --arm {grep,cbm,rueca,vector,rueca-hybrid,rueca-semantic,all} --suite {s1,s3,data,health,org,s2,all} [--lang FAMILY ...] [--only ID ...] [--workers N] [--force] [--split gated|calibration]
+  rueca-bench run    --arm {grep,cbm,rueca,vector,rueca-hybrid,rueca-semantic,rueca-lexical,all} --suite {s1,s3,data,health,org,s2,all} [--lang FAMILY ...] [--only ID ...] [--workers N] [--force] [--split gated|calibration]
   rueca-bench compare --arms ARM[:TAG] ... [--base grep] [--split calibration|gated|all] [--variant kw|raw|both] [--cache DIR] [--json OUT]
   rueca-bench presets [--presets NAME ...] [--split calibration|gated|all] [--no-throughput] [--inputs N] [--cache DIR] [--json OUT]
   rueca-bench sweep  --arm rueca --mode hybrid|semantic [--alpha A,B,...] [--norm minmax,theoretical] [--n N,...] [--split calibration] [--lang FAMILY ...]

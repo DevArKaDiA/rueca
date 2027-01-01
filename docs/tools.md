@@ -500,6 +500,50 @@ using the one it had, and names the one on its way
   about it (`RUECA_EMBED_MODEL` or `RUECA_MODELS_FILE` unset) answers
   lexically, with a warning that names those variables.
 
+When the deployer turned the **reranker stage** on (`RUECA_RERANK=1`,
+[RFC 0007](rfcs/0007-semantic-search.md) §7.5), the first `k` candidates of
+the ranking are reordered by a cross-encoder that reads the query with each
+candidate's text, in every `mode`:
+
+```json
+"retrieval": {"mode": "hybrid", "model": "qwen3-0.6b-q8:3f9a1c2b", "alpha": 0.5,
+              "reranker": {"model": "qwen3-reranker-0.6b-q8:2689173a", "k": 50}}
+```
+
+- `reranker.model` is the reranker's preset and a prefix of its model key
+  (`endpoint:<model>:…` for a reranker endpoint); `reranker.k` how many
+  candidates it scored. **Omitted when the stage did not run**: it is off
+  by default, and then the answer is the first stage's, byte for byte.
+- The stage is the deployer's. `search_symbols` has no argument for it: a
+  call cannot spend seconds of CPU the deployer did not grant.
+- A reranked candidate's score is the reranker's relevance, in `[0, 1]`;
+  candidates below `k` keep the first-stage order, with scores scaled
+  under the lowest reranked one. `offset` and `cursor` page that one
+  ranking.
+- A reranker that cannot run (missing weights, a bad setting, an endpoint
+  that is not allowed or does not answer) leaves the first-stage order and
+  says why in `warnings`.
+
+An answer says when something **left the machine** to produce it
+([RFC 0007](rfcs/0007-semantic-search.md) §18.6):
+
+```json
+"retrieval": {"mode": "hybrid", "model": "remote:voyage/voyage-code-3:51c0a9be", "alpha": 0.5,
+              "remote": ["query"]}
+```
+
+- `remote` holds `"query"` when the query text was embedded by a provider
+  (a snapshot indexed with a `remote:<provider>/<model>` preset: there are
+  no local weights, so this is the one case where a query is not embedded
+  locally), and `"rerank"` when the query and the candidates' text were
+  scored by a reranker endpoint or a provider reranker. **Omitted
+  otherwise**: with a local model, and with an accelerator endpoint
+  (`RUECA_EMBED_ENDPOINT`), which only ever receives documents while
+  indexing.
+- Both need `[retrieval] allow_remote = true` in the store's `rueca.toml`.
+  Without it the query stays local: the call ranks lexically (or keeps the
+  first-stage order) and `warnings` names the key.
+
 Results, grouped by snapshot and file in rank order (a group sits where its
 best result ranks):
 
@@ -1194,8 +1238,11 @@ rueca contracts [--org FILE|NAME | --root PATH] [--repo ID [--ref NAME]]
 
 rueca models list | pull [PRESET] | import PRESET FILE | rm PRESET | path PRESET [--store DIR] [--json]
     The model catalogue and its weights (RFC 0007 §4.4, §18.5): `list`
-    prints every preset and custom model (role, tier, measured CPU
-    tokens/s, status, cache state, quantization, width, size); `pull`
+    prints every preset and custom model (role: embedder or reranker,
+    tier, measured CPU tokens/s, status, cache state, quantization, width,
+    size), then the `remote:` provider presets, which have no weights
+    (`remote` in the JSON: name, role, the variable that holds the API
+    key, what is sent); `pull`
     downloads a model's GGUF file (default: RUECA_EMBED_MODEL, else
     RUECA_EMBED_PRESET, else `[retrieval] preset` of <store>/rueca.toml,
     else qwen3-0.6b-q8) and checks its size and sha256 — the only command

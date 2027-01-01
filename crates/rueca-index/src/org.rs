@@ -58,6 +58,15 @@ struct OrgFile {
     name: String,
     #[serde(default, rename = "repo")]
     repos: Vec<RepoFile>,
+    #[serde(default)]
+    retrieval: OrgRetrieval,
+}
+
+/// `[retrieval]` of an organization file.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrgRetrieval {
+    allow_remote: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,6 +104,11 @@ pub struct OrgRepoConfig {
 pub struct OrgConfig {
     pub name: String,
     pub repos: Vec<OrgRepoConfig>,
+    /// `[retrieval] allow_remote`: whether this organization's code may
+    /// leave the process (an accelerator endpoint, a `remote:` preset;
+    /// RFC 0007 §3.5). Set, it decides for `rueca index --org`, whatever
+    /// the store's `rueca.toml` says; unset, the store's key does.
+    pub allow_remote: Option<bool>,
 }
 
 fn expand(path: &str, base: &Path) -> PathBuf {
@@ -137,7 +151,7 @@ impl OrgConfig {
             }
             repos.push(OrgRepoConfig { source, id: r.id, refs: ref_names });
         }
-        Ok(OrgConfig { name: f.name, repos })
+        Ok(OrgConfig { name: f.name, repos, allow_remote: f.retrieval.allow_remote })
     }
 
     /// The working tree of a member: its path, or its clone under `store`.
@@ -326,6 +340,18 @@ pub fn index_org_with_embedder(
 ) -> anyhow::Result<OrgIndexReport> {
     let started = Instant::now();
     let cfg = &opts.config;
+    // The organization's `allow_remote` decides for its members, and a
+    // refusal comes before any of them is indexed.
+    let embed = opts.embed.clone().map(|mut e| {
+        if let Some(allowed) = cfg.allow_remote {
+            e.allow_remote = allowed;
+            e.allow_remote_file = format!("the file of organization `{}` (rueca-org.toml)", cfg.name);
+        }
+        e
+    });
+    if let Some(e) = &embed {
+        e.remote_gate()?;
+    }
     let targets = targets(cfg, &opts.store, opts.only.as_deref())?;
     let member_options = |r: &OrgRepoConfig, root: &Path, flip: crate::Flip| IndexOptions {
         root: root.to_path_buf(),
@@ -333,7 +359,7 @@ pub fn index_org_with_embedder(
         repo: r.id.clone(),
         budget: opts.budget.clone(),
         threads: opts.threads,
-        embed: opts.embed.clone().map(|e| crate::EmbedConfig { flip, ..e }),
+        embed: embed.clone().map(|e| crate::EmbedConfig { flip, ..e }),
         ..IndexOptions::default()
     };
     let mut indexed = Vec::new();

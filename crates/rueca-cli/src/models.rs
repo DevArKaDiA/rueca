@@ -103,12 +103,30 @@ fn row(p: &Preset, state: CacheState) -> Value {
     })
 }
 
+/// The provider presets RFC 0007 §3.5 lists (any other model of these
+/// providers works by name): no weights, opt-in behind `allow_remote`.
+fn remote_rows() -> Vec<Value> {
+    rueca_embed::provider::LISTED
+        .iter()
+        .filter_map(|(name, role)| {
+            let spec = rueca_embed::provider::RemoteSpec::parse(name).ok()??;
+            Some(json!({
+                "preset": name,
+                "role": role.as_str(),
+                "tier": "unmeasured",
+                "key_env": spec.provider.key_env(),
+                "sends": spec.sends(),
+            }))
+        })
+        .collect()
+}
+
 fn list(cache: &ModelCache, catalogue: &Catalogue, json_out: bool, pretty: bool) {
     let presets = cache.list(catalogue);
     let broken = catalogue.broken();
     if json_out {
         let rows: Vec<Value> = presets.iter().map(|(p, s)| row(p, *s)).collect();
-        let mut out = json!({ "models_dir": cache.root(), "presets": rows });
+        let mut out = json!({ "models_dir": cache.root(), "presets": rows, "remote": remote_rows() });
         if !broken.is_empty() {
             out["unusable"] = broken.iter().map(|(name, why)| json!({ "preset": name, "error": why })).collect();
         }
@@ -139,6 +157,17 @@ fn list(cache: &ModelCache, catalogue: &Catalogue, json_out: bool, pretty: bool)
     }
     for (name, why) in &broken {
         println!("{name}: unusable: {why}");
+    }
+    println!(
+        "provider presets (no weights; opt-in: they need `[retrieval] allow_remote = true`, and the query goes to the provider too):"
+    );
+    for r in remote_rows() {
+        println!(
+            "  {:<38} {:<8} key: {}",
+            r["preset"].as_str().unwrap_or_default(),
+            r["role"].as_str().unwrap_or_default(),
+            r["key_env"].as_str().unwrap_or_default()
+        );
     }
     println!("models directory: {}", cache.root().display());
     println!("CPU TOK/S: measured on one machine (docs/decisions.md); only the `default` tier has quality gates");

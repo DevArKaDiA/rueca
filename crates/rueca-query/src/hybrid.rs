@@ -153,6 +153,9 @@ pub struct PresetQueryLoader {
 
 impl QueryEmbedderLoader for PresetQueryLoader {
     fn load(&self, meta: &VectorsMeta) -> anyhow::Result<Arc<dyn Embedder>> {
+        if rueca_embed::is_remote_preset(&meta.preset) {
+            return self.load_provider(meta);
+        }
         let preset = rueca_embed::preset(&meta.preset)?;
         // On the CPU with a few threads by default (RFC 0007 §18.3): a GPU
         // busy with a bulk job never delays an answer.
@@ -174,6 +177,39 @@ impl QueryEmbedderLoader for PresetQueryLoader {
             e.meta().embed_key.to_string() == meta.embed_key,
             "the local `{}` model differs from the one that embedded the snapshot (embed key {}); \
              re-index with `rueca index --embed`",
+            meta.preset,
+            short(&meta.embed_key)
+        );
+        Ok(e)
+    }
+}
+
+impl PresetQueryLoader {
+    /// The query embedder of a snapshot a provider embedded (RFC 0007
+    /// §18.6): there are no local weights, so the query goes to the
+    /// provider, which `allow_remote` must permit in this store.
+    fn load_provider(&self, meta: &VectorsMeta) -> anyhow::Result<Arc<dyn Embedder>> {
+        let spec = rueca_embed::provider::RemoteSpec::embedder(&meta.preset)?;
+        let file = self.store.join(rueca_embed::config::CONFIG_FILE);
+        let asked_by = format!("answering with the vectors of `{}`", meta.preset);
+        rueca_embed::remote_gate(
+            rueca_embed::RetrievalConfig::load(&self.store)?.remote_allowed(),
+            rueca_embed::RemoteUse {
+                asked_by: &asked_by,
+                sends: &format!("each query to the {} API", spec.provider.as_str()),
+                file: &file.to_string_lossy(),
+            },
+        )?;
+        let opts = EmbedOptions {
+            max_tokens: meta.token_budget,
+            text_builder_version: meta.text_builder_version,
+            ..EmbedOptions::default()
+        };
+        let cache = rueca_embed::ModelCache::for_store(&self.store);
+        let e: Arc<dyn Embedder> = Arc::from(rueca_embed::backend::load_named(&cache, &meta.preset, &opts)?);
+        anyhow::ensure!(
+            e.meta().embed_key.to_string() == meta.embed_key,
+            "`{}` would not give the vectors the snapshot holds (embed key {}); re-index with `rueca index --embed`",
             meta.preset,
             short(&meta.embed_key)
         );
@@ -203,6 +239,12 @@ pub(crate) struct Retrieval {
     pub eta_s: Option<u64>,
     /// The model being embedded to replace the one that answered.
     pub switch: Option<Switch>,
+    /// The reranker that ordered the first candidates, when the stage ran.
+    pub reranker: Option<crate::rerank::RerankInfo>,
+    /// What left this process to answer (RFC 0007 §18.6): `query` (the
+    /// query text, embedded by a provider) and `rerank` (the query and the
+    /// candidates' text, scored by an endpoint or a provider).
+    pub remote: Vec<&'static str>,
 }
 
 /// A model switch in progress (RFC 0007 §18.5): the answer used the model
@@ -283,6 +325,12 @@ impl Retrieval {
                 sw.insert("eta_s".into(), json!(eta));
             }
             m.insert("switch".into(), Value::Object(sw));
+        }
+        if let Some(r) = &self.reranker {
+            m.insert("reranker".into(), r.to_json());
+        }
+        if !self.remote.is_empty() {
+            m.insert("remote".into(), json!(self.remote));
         }
         if !self.warnings.is_empty() {
             m.insert("warnings".into(), json!(self.warnings));
@@ -403,6 +451,23 @@ impl Engine {
         base: &SymbolQuery,
         mode: Option<SearchModeArg>,
     ) -> anyhow::Result<(RankedNodes, Retrieval)> {
+        // The reranker stage (§7.5), when the deployer turned it on: the
+        // first stage from the top, its first K reranked, then the page.
+        let Some(k) = self.rerank_k() else { return self.first_stage(sel, base, mode) };
+        let limit = if base.limit == 0 { 20 } else { base.limit };
+        let pool = SymbolQuery { offset: 0, limit: base.offset.saturating_add(limit).max(k), ..base.clone() };
+        let (mut hits, mut retrieval) = self.first_stage(sel, &pool, mode)?;
+        self.rerank_stage(sel, &base.text, &mut hits, k, &mut retrieval)?;
+        Ok((hits.into_iter().skip(base.offset).take(limit).collect(), retrieval))
+    }
+
+    /// The first stage: BM25, or its fusion with the dense ranking.
+    fn first_stage(
+        &self,
+        sel: &Selection,
+        base: &SymbolQuery,
+        mode: Option<SearchModeArg>,
+    ) -> anyhow::Result<(RankedNodes, Retrieval)> {
         if mode == Some(SearchModeArg::Lexical) {
             return Ok((self.rank_symbols(sel, base)?, Retrieval::lexical(Vec::new())));
         }
@@ -451,7 +516,11 @@ impl Engine {
             self.coverage(sel, &all.iter().map(|_| None).collect::<Vec<_>>()).apply(&mut r);
             return Ok(Setup::Lexical(r));
         };
-        let query = match self.query_embedder(&meta).and_then(|e| Ok(e.embed_query(text)?)) {
+        let embedded = self.query_embedder(&meta).and_then(|e| {
+            let by_provider = e.meta().backend == rueca_embed::Backend::Remote;
+            Ok((e.embed_query(text)?, by_provider))
+        });
+        let (query, by_provider) = match embedded {
             Ok(q) => q,
             Err(e) if explicit => return Err(e.context("semantic search unavailable")),
             Err(e) => {
@@ -466,6 +535,10 @@ impl Engine {
             sel.views.iter().zip(&vectors).filter(|(_, x)| x.is_none()).map(|(v, _)| v.repo().to_string()).collect();
         let model = Some(format!("{}:{}", meta.preset, short(&meta.model_key)));
         let mut r = Retrieval { mode: "hybrid", model, alpha: None, lexical, warnings, ..Retrieval::default() };
+        if by_provider {
+            // The one case where a query leaves the machine (§18.6).
+            r.remote.push("query");
+        }
         self.coverage(sel, &vectors).apply(&mut r);
         if let Some(m) = self.fusion.mask {
             // The measurement knob: report the coverage it leaves.

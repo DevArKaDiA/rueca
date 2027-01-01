@@ -75,6 +75,15 @@
 //! download or embed. `vectors gc` deletes the vector cache directories no
 //! snapshot uses: what a model switch leaves behind.
 //!
+//! Three things can send text out of the process, all off by default and
+//! all refused unless `[retrieval] allow_remote = true` is in the store's
+//! `rueca.toml` (RFC 0007 §18.6): an accelerator endpoint for `index
+//! --embed` (`RUECA_EMBED_ENDPOINT`), a reranker endpoint
+//! (`RUECA_RERANK_ENDPOINT`) and the `remote:<provider>/<model>` presets.
+//! The reranker stage of `search_symbols` (`RUECA_RERANK`, RFC 0007 §7.5)
+//! is off by default too, and is read by whatever answers queries: `mcp`,
+//! `query`, `serve`.
+//!
 //! Code mode (RFC 0009, experimental): `mcp --experimental-code-mode` (or
 //! `RUECA_EXPERIMENTAL_CODE_MODE=1`) also serves the `execute` and
 //! `describe_api` tools, and `query --experimental-code-mode` (or the same
@@ -515,7 +524,13 @@ fn embed_config(store: &Path, arg: rueca_embed::EmbedArg<'_>) -> anyhow::Result<
     let env_preset = rueca_embed::registry::env_preset()?;
     let preset = file.index_preset(arg, embed_env.as_deref(), env_preset.as_deref());
     let Some(preset) = preset else { return Ok(None) };
-    catalogue.embedder(&preset)?;
+    if rueca_embed::is_remote_preset(&preset) {
+        // A provider preset (RFC 0007 §18.6): no catalogue entry, no
+        // weights; `allow_remote` is checked before anything is indexed.
+        rueca_embed::provider::RemoteSpec::embedder(&preset)?;
+    } else {
+        catalogue.embedder(&preset)?;
+    }
     use rueca_embed::budget::{Context, Cores, Settings};
     let settings = Settings::resolve(&file, &env)?;
     let budget = settings.bulk(Context::Index, Cores::detect(), None);
@@ -527,7 +542,12 @@ fn embed_config(store: &Path, arg: rueca_embed::EmbedArg<'_>) -> anyhow::Result<
             rueca_embed::budget::THREADS_ENV
         );
     }
-    Ok(Some(rueca_index::EmbedConfig {
+    // An accelerator endpoint (RFC 0007 §18.6) embeds the documents in
+    // place of the local runtime. It sends code out of the process, so it
+    // is refused here, before anything is indexed, unless `[retrieval]
+    // allow_remote` is set; `rueca index --org` asks its organization file
+    // first (`rueca_index::org`).
+    let cfg = rueca_index::EmbedConfig {
         preset,
         dims: file.dims,
         threads: Some(budget.threads),
@@ -535,8 +555,12 @@ fn embed_config(store: &Path, arg: rueca_embed::EmbedArg<'_>) -> anyhow::Result<
         nice: budget.nice,
         require_gpu: budget.require_gpu,
         switch_coverage: settings.switch_coverage(),
+        endpoint: rueca_embed::EndpointConfig::resolve(&env, rueca_embed::endpoint::EMBED_ENDPOINT_ENV)?,
+        allow_remote: file.remote_allowed(),
+        allow_remote_file: store.join(rueca_embed::config::CONFIG_FILE).to_string_lossy().into_owned(),
         ..rueca_index::EmbedConfig::default()
-    }))
+    };
+    Ok(Some(cfg))
 }
 
 fn cmd_index(store: &Path, cmd: IndexCmd, out: Output) -> anyhow::Result<()> {

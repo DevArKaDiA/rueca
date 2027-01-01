@@ -156,6 +156,15 @@ pub fn rueca(store: &Path) -> Command {
         "RUECA_EMBED_BACKEND",
         "RUECA_EMBED_SWITCH_COVERAGE",
         "RUECA_VECTOR_DIR",
+        "RUECA_EMBED_ENDPOINT",
+        "RUECA_EMBED_ENDPOINT_MODEL",
+        "RUECA_EMBED_ENDPOINT_KEY",
+        "RUECA_RERANK",
+        "RUECA_RERANK_PRESET",
+        "RUECA_RERANK_K",
+        "RUECA_RERANK_ENDPOINT",
+        "RUECA_RERANK_ENDPOINT_MODEL",
+        "RUECA_RERANK_ENDPOINT_KEY",
     ] {
         c.env_remove(var);
     }
@@ -194,4 +203,52 @@ pub fn query(p: &Project, tool: &str, mut args: Value) -> Value {
 /// Qualified names of a list of briefs.
 pub fn qns(v: &Value) -> Vec<String> {
     v.as_array().unwrap().iter().map(|b| b["qualified_name"].as_str().unwrap().to_string()).collect()
+}
+
+/// One request a [`serve`]d fake saw: its path and JSON body.
+#[derive(Debug, Clone)]
+pub struct Seen {
+    pub path: String,
+    pub body: Value,
+}
+
+/// A one-thread HTTP/1.1 server on a loopback port that answers each
+/// request with `handler`'s JSON (status 200); returns its base URL and
+/// the log of requests. Tests stand it in for an endpoint or a provider:
+/// no real one is ever called.
+pub fn serve(
+    handler: impl Fn(&Seen) -> Value + Send + 'static,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Seen>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            r.read_line(&mut first).unwrap();
+            let path = first.split_whitespace().nth(1).unwrap_or_default().to_string();
+            let (mut line, mut len) = (String::new(), 0);
+            while r.read_line(&mut line).unwrap() > 2 {
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let mut body = vec![0; len];
+            r.read_exact(&mut body).unwrap();
+            let req = Seen { path, body: serde_json::from_slice(&body).unwrap_or(Value::Null) };
+            log.lock().unwrap().push(req.clone());
+            let out = handler(&req).to_string();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                out.len()
+            );
+            let _ = stream.write_all(format!("{head}{out}").as_bytes());
+        }
+    });
+    (url, seen)
 }

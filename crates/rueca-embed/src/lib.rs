@@ -32,6 +32,9 @@
 //!   512 by default); queries at their own budget, 512 capped by the
 //!   preset's context, whatever the documents' budget.
 //! - [`RetrievalConfig`] reads `[retrieval]` of `<store>/rueca.toml`.
+//! - [`Reranker`] scores documents against a query, the optional second
+//!   stage of RFC 0007 §7.5 ([`rerank`]); `backend::rerank` runs
+//!   Qwen3-Reranker on llama.cpp.
 //!
 //! # Determinism (RFC 0007 §9)
 //!
@@ -51,20 +54,28 @@ pub mod cache;
 pub mod config;
 #[cfg(feature = "embeddings")]
 mod download;
+pub mod endpoint;
 mod error;
 pub mod gguf;
 pub mod hashing;
+#[cfg(feature = "embeddings")]
+pub mod http;
 pub mod key;
 pub mod presets;
+pub mod provider;
 pub mod registry;
+pub mod rerank;
 pub mod vector;
 
 pub use cache::{CacheState, MODEL_DIR_ENV, ModelCache};
-pub use config::{EmbedArg, EmbedEnv, RetrievalConfig};
+pub use config::{EmbedArg, EmbedEnv, RemoteUse, RetrievalConfig, remote_gate};
+pub use endpoint::EndpointConfig;
 pub use error::{Error, Result};
 pub use key::{Backend, EmbedKey, ModelKey, ModelMeta, TEXT_BUILDER_VERSION, VectorEncoding, VectorKey};
-pub use presets::{DEFAULT_PRESET, PRESETS, Preset, PresetStatus, Role, Tier, preset};
+pub use presets::{DEFAULT_PRESET, DEFAULT_RERANK_PRESET, PRESETS, Preset, PresetStatus, Role, Tier, preset};
+pub use provider::is_remote_preset;
 pub use registry::{Catalogue, catalogue};
+pub use rerank::{RerankOptions, RerankSettings, Reranker};
 
 use presets::QueryStyle;
 
@@ -291,6 +302,27 @@ pub fn model_input(input: &EmbedInput, query_prefix: &str, document_prefix: &str
     }
 }
 
+/// The shortest prefix of `text`, at a character boundary, for which
+/// `full` holds; the whole text when it never does. `full` must be
+/// monotone: once true for a prefix, true for every longer one.
+pub fn shortest_prefix(text: &str, full: impl Fn(&str) -> bool) -> &str {
+    if !full(text) {
+        return text;
+    }
+    let mut bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    bounds.push(text.len());
+    let (mut lo, mut hi) = (0, bounds.len() - 1);
+    while lo < hi {
+        let mid = usize::midpoint(lo, hi);
+        if full(&text[..bounds[mid]]) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    &text[..bounds[lo]]
+}
+
 /// Turns texts into unit vectors.
 pub trait Embedder: Send + Sync {
     /// What this embedder's vectors can be compared with.
@@ -305,6 +337,17 @@ pub trait Embedder: Send + Sync {
     /// Tokens an input costs as embedded (prefix, budget cut and special
     /// tokens included).
     fn token_count(&self, input: &EmbedInput) -> usize;
+
+    /// The part of a document that its token budget keeps: what this
+    /// embedder reads of `text`. An endpoint is sent only this
+    /// ([`endpoint::EndpointEmbedder`]), so that it embeds what the local
+    /// runtime would. The default finds the shortest prefix whose
+    /// [`Embedder::token_count`] reaches the budget; a runtime that knows
+    /// where its tokens end answers exactly.
+    fn kept_text<'t>(&self, text: &'t str) -> &'t str {
+        let budget = self.meta().token_budget;
+        shortest_prefix(text, |prefix| self.token_count(&EmbedInput::document(prefix)) >= budget)
+    }
 
     /// Embeds a batch; one L2-normalized vector of [`Embedder::dims`]
     /// components per input, in input order.
@@ -338,6 +381,19 @@ pub trait Embedder: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortest_prefix_stops_where_the_predicate_turns_true() {
+        assert_eq!(shortest_prefix("abcdef", |p| p.len() >= 3), "abc");
+        assert_eq!(shortest_prefix("abc", |p| p.len() >= 9), "abc");
+        assert_eq!(shortest_prefix("abc", |_| true), "");
+        // Never inside a character.
+        assert_eq!(shortest_prefix("ñandú corre", |p| p.len() >= 2), "ñ");
+        // The default cut of an embedder: the words its budget keeps.
+        let e = hashing::HashingEmbedder::new(8, 1, 3);
+        assert_eq!(e.kept_text("one two three four five"), "one two three");
+        assert_eq!(e.kept_text("one two"), "one two");
+    }
 
     #[test]
     fn query_prefix_uses_the_instruction_override() {
