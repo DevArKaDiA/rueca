@@ -128,6 +128,13 @@ pub struct IndexOptions {
 }
 
 impl IndexOptions {
+    /// Refuses a run whose embedding would send code out of the process
+    /// without `allow_remote` ([`EmbedConfig::remote_gate`]); a run that
+    /// does not embed sends nothing.
+    fn remote_gate(&self) -> rueca_embed::Result<()> {
+        self.embed.as_ref().map_or(Ok(()), EmbedConfig::remote_gate)
+    }
+
     /// The ref name and commit the snapshot is pinned to, when set. Both or
     /// neither must be set, and `repo` with them (an export has no `.git`
     /// to read an identity from).
@@ -315,9 +322,7 @@ pub fn index_worktree_with_embedder(
     let started = Instant::now();
     // Before anything is read or published: code leaves the process only
     // with `allow_remote` (RFC 0007 §18.6).
-    if let Some(cfg) = &opts.embed {
-        cfg.remote_gate()?;
-    }
+    opts.remote_gate()?;
     let pinned = opts.pinned()?;
     let root = fs::canonicalize(&opts.root).with_context(|| format!("cannot access {}", opts.root.display()))?;
     anyhow::ensure!(root.is_dir(), "{} is not a directory", root.display());

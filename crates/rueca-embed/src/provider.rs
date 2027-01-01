@@ -34,10 +34,12 @@
 //!   project's tests or bench: the clients are checked against a local
 //!   fake of each API. The tier of every provider preset is `unmeasured`.
 
+use crate::EmbedOptions;
+#[cfg(feature = "embeddings")]
+use crate::InputKind;
 use crate::error::{Error, Result};
 use crate::key::{Backend, EmbedKey, ModelKey, ModelMeta, VectorEncoding};
 use crate::presets::{Pooling, Role};
-use crate::{EmbedOptions, InputKind};
 
 #[cfg(feature = "embeddings")]
 pub use client::{Endpoint, RemoteEmbedder, RemoteReranker};
