@@ -69,7 +69,7 @@ pub use error::{Error, Result};
 pub use key::{Backend, EmbedKey, ModelKey, ModelMeta, TEXT_BUILDER_VERSION, VectorEncoding, VectorKey};
 pub use presets::{DEFAULT_PRESET, DEFAULT_RERANK_PRESET, PRESETS, Preset, PresetStatus, Role, Tier, preset};
 pub use registry::{Catalogue, catalogue};
-pub use rerank::{RerankOptions, Reranker};
+pub use rerank::{RerankOptions, RerankSettings, Reranker};
 
 use presets::QueryStyle;
 

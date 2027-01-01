@@ -203,6 +203,12 @@ pub(crate) struct Retrieval {
     pub eta_s: Option<u64>,
     /// The model being embedded to replace the one that answered.
     pub switch: Option<Switch>,
+    /// The reranker that ordered the first candidates, when the stage ran.
+    pub reranker: Option<crate::rerank::RerankInfo>,
+    /// What left this process to answer (RFC 0007 §18.6): `query` (the
+    /// query text, embedded by a provider) and `rerank` (the query and the
+    /// candidates' text, scored by an endpoint or a provider).
+    pub remote: Vec<&'static str>,
 }
 
 /// A model switch in progress (RFC 0007 §18.5): the answer used the model
@@ -283,6 +289,12 @@ impl Retrieval {
                 sw.insert("eta_s".into(), json!(eta));
             }
             m.insert("switch".into(), Value::Object(sw));
+        }
+        if let Some(r) = &self.reranker {
+            m.insert("reranker".into(), r.to_json());
+        }
+        if !self.remote.is_empty() {
+            m.insert("remote".into(), json!(self.remote));
         }
         if !self.warnings.is_empty() {
             m.insert("warnings".into(), json!(self.warnings));
@@ -398,6 +410,23 @@ impl Engine {
     /// The ranking of `search_symbols` in the requested mode, honoring
     /// `base.offset` / `base.limit`, and what the envelope says about it.
     pub(crate) fn rank_with_mode(
+        &self,
+        sel: &Selection,
+        base: &SymbolQuery,
+        mode: Option<SearchModeArg>,
+    ) -> anyhow::Result<(RankedNodes, Retrieval)> {
+        // The reranker stage (§7.5), when the deployer turned it on: the
+        // first stage from the top, its first K reranked, then the page.
+        let Some(k) = self.rerank_k() else { return self.first_stage(sel, base, mode) };
+        let limit = if base.limit == 0 { 20 } else { base.limit };
+        let pool = SymbolQuery { offset: 0, limit: base.offset.saturating_add(limit).max(k), ..base.clone() };
+        let (mut hits, mut retrieval) = self.first_stage(sel, &pool, mode)?;
+        self.rerank_stage(sel, &base.text, &mut hits, k, &mut retrieval)?;
+        Ok((hits.into_iter().skip(base.offset).take(limit).collect(), retrieval))
+    }
+
+    /// The first stage: BM25, or its fusion with the dense ranking.
+    fn first_stage(
         &self,
         sel: &Selection,
         base: &SymbolQuery,

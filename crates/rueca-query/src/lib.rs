@@ -207,6 +207,7 @@ mod hybrid;
 pub mod multiref;
 mod orgsel;
 mod refset;
+mod rerank;
 mod shapes;
 pub mod snapshot;
 mod text;
@@ -235,6 +236,7 @@ pub use args::{
 pub use compact::render_text;
 pub use deadline::DeadlineExceeded;
 pub use hybrid::{FusionParams, Norm, PresetQueryLoader, QueryEmbedderLoader};
+pub use rerank::{PresetRerankerLoader, RERANK_TEXT_TOKENS, RerankerLoader};
 pub use text::split_lines;
 
 use deadline::Deadline;
@@ -430,6 +432,14 @@ pub struct Engine {
     /// the clones (a failure is kept too, so an absent model is not retried
     /// on every call).
     embedders: Arc<Mutex<HashMap<String, hybrid::EmbedderSlot>>>,
+    /// The reranker stage as configured (RFC 0007 §7.5), or why its
+    /// settings could not be read.
+    rerank: Result<rueca_embed::RerankSettings, String>,
+    /// Where the reranker comes from.
+    rerank_loader: Arc<dyn RerankerLoader>,
+    /// The reranker, loaded once per process and shared by the clones (a
+    /// failure is kept too).
+    reranker: Arc<Mutex<Option<rerank::RerankerSlot>>>,
 }
 
 /// What an engine and its clones have opened into their shared caches since
@@ -484,8 +494,27 @@ impl Engine {
             fusion: FusionParams::resolve(&rueca_embed::RetrievalConfig::load(&store_dir).unwrap_or_default()),
             query_loader: Arc::new(PresetQueryLoader { store: store_dir.clone() }),
             embedders: Arc::new(Mutex::new(HashMap::new())),
+            rerank: rueca_embed::RerankSettings::load(&store_dir).map_err(|e| e.to_string()),
+            rerank_loader: Arc::new(PresetRerankerLoader { store: store_dir.clone() }),
+            reranker: Arc::new(Mutex::new(None)),
             store_dir,
         })
+    }
+
+    /// Sets the reranker stage (default: [`rueca_embed::RerankSettings::load`]
+    /// over the environment and `<store>/rueca.toml`, which is off).
+    pub fn with_rerank(mut self, settings: rueca_embed::RerankSettings) -> Engine {
+        self.rerank = Ok(settings);
+        self.reranker = Arc::new(Mutex::new(None));
+        self
+    }
+
+    /// Sets where the reranker comes from (default: the catalogue of
+    /// `rueca-embed`, weights from the store's model cache).
+    pub fn with_reranker(mut self, loader: Arc<dyn RerankerLoader>) -> Engine {
+        self.rerank_loader = loader;
+        self.reranker = Arc::new(Mutex::new(None));
+        self
     }
 
     /// Sets the hybrid search fusion (default: [`FusionParams::resolve`]
@@ -592,6 +621,9 @@ impl Engine {
             fusion: self.fusion,
             query_loader: self.query_loader.clone(),
             embedders: self.embedders.clone(),
+            rerank: self.rerank.clone(),
+            rerank_loader: self.rerank_loader.clone(),
+            reranker: self.reranker.clone(),
         }
     }
 

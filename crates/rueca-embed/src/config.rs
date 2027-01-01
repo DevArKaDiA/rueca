@@ -15,6 +15,9 @@
 //! nice = 10                  # niceness added to a bulk process; 0: none
 //! backend = "auto"           # bulk backend: "auto", "cpu", "metal", "cuda", "vulkan"
 //! switch_coverage = 1.0      # share of a snapshot a new model covers before it is published
+//! rerank = false             # the reranker stage (RFC 0007 §7.5)
+//! rerank_k = 50              # candidates the reranker scores
+//! rerank_preset = "qwen3-reranker-0.6b-q8"
 //! ```
 //!
 //! Every key is optional. Command-line arguments and environment variables
@@ -22,8 +25,9 @@
 //! `RUECA_EMBED_THREADS`, `RUECA_EMBED_RESERVE_CORES`,
 //! `RUECA_EMBED_QUERY_THREADS`, `RUECA_EMBED_QUERY_BACKEND`,
 //! `RUECA_EMBED_NICE`, `RUECA_EMBED_BACKEND`,
-//! `RUECA_EMBED_SWITCH_COVERAGE` ([`crate::budget`]), and the
-//! experiment knobs `RUECA_FUSION_ALPHA`, `RUECA_FUSION_N`,
+//! `RUECA_EMBED_SWITCH_COVERAGE` ([`crate::budget`]), the reranker's
+//! `RUECA_RERANK`, `RUECA_RERANK_PRESET`, `RUECA_RERANK_K`
+//! ([`crate::rerank`]), and the experiment knobs `RUECA_FUSION_ALPHA`, `RUECA_FUSION_N`,
 //! `RUECA_FUSION_NORM`) take precedence over the file, and the file over
 //! the built-in defaults.
 //!
@@ -73,6 +77,14 @@ pub struct RetrievalConfig {
     /// Share of a snapshot's symbols a newly chosen model must cover
     /// before its vectors are published, in `[0, 1]` (default 1.0).
     pub switch_coverage: Option<f64>,
+    /// Whether `search_symbols` reranks its first candidates (default
+    /// false, in every mode).
+    pub rerank: Option<bool>,
+    /// Candidates the reranker scores (default 50).
+    pub rerank_k: Option<usize>,
+    /// Reranker preset (default: the first reranker whose weights are in
+    /// the cache).
+    pub rerank_preset: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
