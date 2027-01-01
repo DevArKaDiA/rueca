@@ -184,8 +184,10 @@ fn a_custom_model_is_listed_and_described() {
     assert!(!out.status.success() && stderr(&out).contains("custom:acme-embed"), "{}", stderr(&out));
 }
 
-/// `rueca models import` registers a local conversion of a preset whose
-/// download is not published, and refuses any other file.
+/// `rueca models import` registers a local copy of a preset's file (a
+/// conversion made offline, or one whose download is not published), and
+/// refuses any other file. The encoder conversions are published: `rueca
+/// models list` says they are available.
 #[test]
 fn models_import_refuses_a_file_that_is_not_the_pinned_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -193,10 +195,13 @@ fn models_import_refuses_a_file_that_is_not_the_pinned_one() {
     let file = gguf(dir.path(), "mine.gguf", &synthetic("bert", 384, 512, Some(1)));
     let out = rueca(&store).args(["models", "import", "minilm-l6-22m", &file]).output().unwrap();
     assert!(!out.status.success() && stderr(&out).contains("pins 46226848 bytes"), "{}", stderr(&out));
-    let out = rueca(&store).args(["models", "pull", "minilm-l6-22m"]).output().unwrap();
-    let err = stderr(&out);
-    assert!(!out.status.success() && err.contains("is unavailable") && err.contains("rueca models import"), "{err}");
-    assert!(!store.join("models").exists(), "nothing was downloaded or copied");
+    assert!(!store.join("models").exists(), "nothing was copied");
+    let list = rueca(&store).env_remove("RUECA_MODEL_DIR").args(["--json", "models", "list"]).output().unwrap();
+    let list = stdout_json(&list);
+    for name in ["coderank-137m", "coderank-137m-q8", "granite-small-47m", "minilm-l6-22m"] {
+        let row = list["presets"].as_array().unwrap().iter().find(|r| r["preset"] == name).unwrap();
+        assert_eq!((&row["status"], &row["cache"]), (&json!("available"), &json!("missing")), "{row}");
+    }
 }
 
 /// `rueca vectors gc` on a store with nothing to collect, and under a

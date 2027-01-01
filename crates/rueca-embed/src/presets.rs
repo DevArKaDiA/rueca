@@ -3,6 +3,8 @@
 //! Every preset names one GGUF file by URL, sha256 and size. Official files
 //! are pinned to a Hugging Face revision (the URL holds the commit), and
 //! their sha256 is the Git LFS object id published for that revision.
+//! Rueca's own conversions are release assets of `DevArKaDiA/rueca-models`,
+//! one immutable tag per file.
 //! Weights are never in the binary: [`crate::ModelCache`] downloads them only
 //! on request (`rueca models pull`) and checks them against this table.
 //!
@@ -43,7 +45,7 @@ pub const ISSUE_INSTRUCTION: &str = "Given a GitHub issue or a question about a 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PresetStatus {
-    /// Official weights, downloadable now.
+    /// Weights downloadable now.
     Available,
     /// A file whose download is not published yet; a local file with the
     /// pinned sha256 still loads.
@@ -401,16 +403,18 @@ const fn encoder(
     }
 }
 
-/// Where a Rueca conversion will be published. Until it is, the preset is
-/// `unavailable` and `rueca models import` registers a local conversion.
+/// Where a Rueca conversion is published: a release asset of
+/// `DevArKaDiA/rueca-models`, under a tag that never changes its file (a new
+/// conversion is a new tag). A conversion enters the table `unavailable`
+/// until its release exists.
 macro_rules! conversion_url {
     ($tag:literal, $file:literal) => {
         concat!("https://github.com/DevArKaDiA/rueca-models/releases/download/", $tag, "/", $file)
     };
 }
 
-const CONVERSION_NOTE: &str = "Rueca conversion (convert_hf_to_gguf.py at llama.cpp d81235049384), not published yet: \
-     convert locally (docs/how-it-works.md, Embeddings) and register the file with `rueca models import`";
+const CONVERSION_NOTE: &str = "Rueca conversion (convert_hf_to_gguf.py at llama.cpp d81235049384), \
+     published in DevArKaDiA/rueca-models";
 
 /// The default preset: the owner's decision (RFC 0007 §3.3, `docs/decisions.md`).
 pub const DEFAULT_PRESET: &str = "qwen3-0.6b-q8";
@@ -505,7 +509,7 @@ pub static PRESETS: &[Preset] = &[
         "coderank-137m",
         CODERANK,
         "F16",
-        (PresetStatus::Unavailable, Some(5_838)),
+        (PresetStatus::Available, Some(5_838)),
         WeightsFile {
             file_name: "CodeRankEmbed-F16.gguf",
             url: conversion_url!("coderankembed-f16-v1", "CodeRankEmbed-F16.gguf"),
@@ -519,7 +523,7 @@ pub static PRESETS: &[Preset] = &[
         "coderank-137m-q8",
         CODERANK,
         "Q8_0",
-        (PresetStatus::Unavailable, Some(8_456)),
+        (PresetStatus::Available, Some(8_456)),
         WeightsFile {
             file_name: "CodeRankEmbed-Q8_0.gguf",
             url: conversion_url!("coderankembed-q8_0-v1", "CodeRankEmbed-Q8_0.gguf"),
@@ -533,7 +537,7 @@ pub static PRESETS: &[Preset] = &[
         "granite-small-47m",
         GRANITE_SMALL,
         "F16",
-        (PresetStatus::Unavailable, Some(15_964)),
+        (PresetStatus::Available, Some(15_964)),
         WeightsFile {
             file_name: "granite-embedding-small-english-r2-F16.gguf",
             url: conversion_url!(
@@ -550,7 +554,7 @@ pub static PRESETS: &[Preset] = &[
         "minilm-l6-22m",
         MINILM_L6,
         "F16",
-        (PresetStatus::Unavailable, Some(34_657)),
+        (PresetStatus::Available, Some(34_657)),
         WeightsFile {
             file_name: "all-MiniLM-L6-v2-F16.gguf",
             url: conversion_url!("all-minilm-l6-v2-f16-v1", "all-MiniLM-L6-v2-F16.gguf"),
@@ -629,6 +633,61 @@ mod tests {
         }
         assert_eq!(PRESETS[0].name, DEFAULT_PRESET);
         assert!(preset("nope").is_err());
+    }
+
+    /// The encoder conversions are published (`DevArKaDiA/rueca-models`,
+    /// one release per tag): each preset pulls the exact release asset,
+    /// with the sha256 and size of the file Rueca made.
+    #[test]
+    fn conversions_are_published_in_rueca_models() {
+        let published = [
+            (
+                "coderank-137m",
+                "coderankembed-f16-v1/CodeRankEmbed-F16.gguf",
+                "8017b5bca09c111b5264cd686274b361aa54213a10cdf307eced3a3a0940444c",
+                274_181_632,
+            ),
+            (
+                "coderank-137m-q8",
+                "coderankembed-q8_0-v1/CodeRankEmbed-Q8_0.gguf",
+                "829cc983d0c54aec5705ee6a3cdf12f6f87db145300d88ec2145bc235d94be9a",
+                146_033_152,
+            ),
+            (
+                "granite-small-47m",
+                "granite-embedding-small-english-r2-f16-v1/granite-embedding-small-english-r2-F16.gguf",
+                "1b258a4a54d7dfacefae85277220b5704402364550037b8b318a050d4168b2b5",
+                97_119_808,
+            ),
+            (
+                "minilm-l6-22m",
+                "all-minilm-l6-v2-f16-v1/all-MiniLM-L6-v2-F16.gguf",
+                "eead83d0c33bb7bd48988ba924046f501413723e0877077212c4edf86a12e26d",
+                46_226_848,
+            ),
+        ];
+        for (name, asset, sha256, bytes) in published {
+            let p = builtin(name).unwrap();
+            assert_eq!(p.status, PresetStatus::Available, "{name}");
+            let w = p.pullable().unwrap();
+            assert_eq!(
+                w.url,
+                format!("https://github.com/DevArKaDiA/rueca-models/releases/download/{asset}"),
+                "{name}"
+            );
+            assert_eq!((w.sha256, w.bytes), (sha256, bytes), "{name}");
+        }
+        let conversions = PRESETS.iter().filter(|p| p.weights.url.contains("/DevArKaDiA/rueca-models/")).count();
+        assert_eq!(conversions, published.len(), "every conversion is listed here");
+    }
+
+    /// A preset whose download is not published refuses `pull` and says why.
+    #[test]
+    fn an_unavailable_preset_is_not_pullable() {
+        let mut p = *builtin("minilm-l6-22m").unwrap();
+        p.status = PresetStatus::Unavailable;
+        let err = p.pullable().unwrap_err().to_string();
+        assert!(err.contains("`minilm-l6-22m` is unavailable"), "{err}");
     }
 
     #[test]

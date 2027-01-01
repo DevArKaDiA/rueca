@@ -21,7 +21,8 @@
   owner's answers to §18.10, and the Jina code embedders (§18.5); PR A
   implemented, with its measurements and what it changed in §18 (§18.11);
   2026-12-31 — PR B implemented, with its measurements and what it
-  changed in §18 (§18.12)
+  changed in §18 (§18.12); 2027-01-01 — the encoder conversions published
+  in `DevArKaDiA/rueca-models`, their presets `available` (§18.5, §18.12)
 - **Depends on:** [RFC 0001](0001-architecture.md) (§8 storage, §11 query engine), [RFC 0004](0004-quality-and-benchmark.md) (metrics,
   calibration split), [RFC 0005](0005-agent-responses.md) (envelope), [RFC 0006](0006-org-graph.md) (org index, routing)
 - **Amends:** [RFC 0001](0001-architecture.md) §8.1 item 5, §11.3, §19 open question 3; [RFC 0002](0002-building-blocks.md) §2
@@ -1716,10 +1717,10 @@ symbols.
 | `qwen3-0.6b-q8` | embedder | **default**; available | 1,450 | 3.8 h |
 | `qwen3-0.6b-f16` | embedder | unmeasured; available | — | — |
 | `qwen3-4b-q4` / `-q8`, `qwen3-8b-q4` / `-q8` | embedder | unmeasured; available | not measured | days *(estimate, §5.6)*; an accelerator is advised |
-| `coderank-137m` | embedder | measured; unavailable until its conversion is published | 5,838 | 57 min |
-| `coderank-137m-q8` | embedder | measured; unavailable until its conversion is published | 8,456 | 39 min |
-| `granite-small-47m` | embedder | measured; unavailable until its conversion is published | 15,964 | 21 min |
-| `minilm-l6-22m` | embedder | measured; unavailable until its conversion is published | 34,657 | 10 min |
+| `coderank-137m` | embedder | measured; available (Rueca conversion, `DevArKaDiA/rueca-models`) | 5,838 | 57 min |
+| `coderank-137m-q8` | embedder | measured; available (Rueca conversion, `DevArKaDiA/rueca-models`) | 8,456 | 39 min |
+| `granite-small-47m` | embedder | measured; available (Rueca conversion, `DevArKaDiA/rueca-models`) | 15,964 | 21 min |
+| `minilm-l6-22m` | embedder | measured; available (Rueca conversion, `DevArKaDiA/rueca-models`) | 34,657 | 10 min |
 | `jina-v2-base-code-161m` | embedder | measured; available (`Q8_0` by `ggml-org`) | 7,901 | 42 min |
 
 That is the catalogue **as shipped by PR B** (§18.12). What stays out:
@@ -1741,10 +1742,11 @@ That is the catalogue **as shipped by PR B** (§18.12). What stays out:
   Tiers: `default` (gated by §11.2), `measured` (bench rows published),
   `unmeasured` (a custom entry, or a preset with no published rows: the
   larger Qwen3 files).
-- The encoder files are Rueca conversions that are **not published
-  yet**: those presets are `unavailable`, and `rueca models import
-  <preset> <file>` registers a local conversion after checking its sha256
-  (`docs/how-it-works.md` §10 has the recipe).
+- The encoder files are Rueca conversions, published since 2027-01-01
+  as release assets of `DevArKaDiA/rueca-models` (§4.4), each with its
+  sha256 and the upstream license; `rueca models pull` downloads them,
+  and `rueca models import <preset> <file>` registers a local copy after
+  checking its sha256 (`docs/how-it-works.md` §10 has the recipe).
 
 **The Jina code embedders** (researched 2026-12-27; scores are Jina's
 own, from the [paper](https://arxiv.org/html/2508.21290), Table 2, which
@@ -2135,9 +2137,14 @@ has the full tables.
 10. **`gte-modernbert-149m` and `qwen3-0.6b-q4` are not ported.** The
     decision of 2026-12-27 names three encoders; the others stay on the
     branch.
-11. **The encoder presets are `unavailable`.** Their conversions are
-    reproducible and not published; `rueca models import` (in §18.9's
-    row B) is how they are used until they are.
+11. **The encoder presets shipped `unavailable`.** Their conversions
+    were reproducible and not published; `rueca models import` (in
+    §18.9's row B) was how they were used. *As built after PR B
+    (2027-01-01):* the four files are release assets of
+    `DevArKaDiA/rueca-models`, one tag per file, under the tags and
+    sha256 PR B pinned (a fresh conversion reproduced all four byte for
+    byte), and the presets are `available`. Nothing else in the table
+    changed.
 12. **Partial coverage is measured with a query-time mask**
     (`RUECA_VECTOR_MASK`, §18.8), not by re-indexing: the mask hides
     vectors by key, the order a cold embed fills them in.

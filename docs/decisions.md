@@ -3,6 +3,7 @@
 <details>
 <summary>Contents</summary>
 
+- [2027-01-01 — Semantic search: the encoder conversions are published; their presets are available (RFC 0007 §18.5)](#2027-01-01--semantic-search-the-encoder-conversions-are-published-their-presets-are-available-rfc-0007-185)
 - [2026-12-31 — Semantic search, PR B: the model registry, switching without a lexical gap, what partial coverage costs (RFC 0007 §18)](#2026-12-31--semantic-search-pr-b-the-model-registry-switching-without-a-lexical-gap-what-partial-coverage-costs-rfc-0007-18)
 - [2026-12-30 — PHP: Laravel routes land on their controller methods](#2026-12-30--php-laravel-routes-land-on-their-controller-methods)
 - [2026-12-27 — Semantic search, PR A: niceness on macOS, the measured thread budget, what an answer says while vectors are partial (RFC 0007 §18)](#2026-12-27--semantic-search-pr-a-niceness-on-macos-the-measured-thread-budget-what-an-answer-says-while-vectors-are-partial-rfc-0007-18)
@@ -78,6 +79,44 @@
 - [2026-10-20 — Open source, vendor-neutral](#2026-10-20--open-source-vendor-neutral)
 
 </details>
+
+## 2027-01-01 — Semantic search: the encoder conversions are published; their presets are available (RFC 0007 §18.5)
+
+The four encoder files PR B left `unavailable` are published as release
+assets of [`DevArKaDiA/rueca-models`](https://github.com/DevArKaDiA/rueca-models).
+Their presets are now `available`, so `rueca models pull` downloads them.
+The owner approved creating the repository and uploading the weights.
+
+| Preset | Release tag / file | Bytes | sha256¹ | Upstream license |
+|---|---|---:|---|---|
+| `coderank-137m` | `coderankembed-f16-v1` / `CodeRankEmbed-F16.gguf` | 274,181,632 | `8017b5bc…0940444c` | MIT |
+| `coderank-137m-q8` | `coderankembed-q8_0-v1` / `CodeRankEmbed-Q8_0.gguf` | 146,033,152 | `829cc983…5d94be9a` | MIT |
+| `granite-small-47m` | `granite-embedding-small-english-r2-f16-v1` / `granite-embedding-small-english-r2-F16.gguf` | 97,119,808 | `1b258a4a…4168b2b5` | Apache-2.0 |
+| `minilm-l6-22m` | `all-minilm-l6-v2-f16-v1` / `all-MiniLM-L6-v2-F16.gguf` | 46,226,848 | `eead83d0…6a12e26d` | Apache-2.0 |
+
+- **The tags, files and sha256 are the ones PR B pinned; none changed.**
+  The cached files had the pinned sha256. A fresh conversion made them
+  again byte for byte: llama.cpp `convert_hf_to_gguf.py` at
+  `d81235049384534c167caea52b85a694f6103d14`, upstream files at the
+  pinned revisions, run by the repository's `convert.sh`. After upload,
+  each download URL returned the pinned sha256.
+- **Licenses, read from each model card at the pinned revision.**
+  CodeRankEmbed declares MIT; granite-embedding-small-english-r2 (IBM)
+  and all-MiniLM-L6-v2 (sentence-transformers) declare Apache-2.0. None
+  of the three repositories has a license file, so the license text comes
+  from SPDX / apache.org, with the attribution and, for Apache-2.0, the
+  notice of change (converted to GGUF). Each release carries its
+  `.LICENSE` file and a `.sha256`. The repository's `LICENSES/` holds the
+  three texts; its README and `convert.sh` are Apache-2.0, like Rueca.
+  No preset is non-commercial (RFC 0002 §2).
+- **Releases are immutable.** A new conversion is a new tag (`…-v2`) and
+  a new sha256 in `presets.rs`, never a replaced asset.
+- **`rueca models import` stays.** It registers a file made or fetched
+  offline, and `PresetStatus::Unavailable` remains for a future
+  conversion that enters the table before its release exists.
+
+¹ The full hashes are in `crates/rueca-embed/src/presets.rs` and in
+`rueca models list --json`.
 
 ## 2026-12-31 — Semantic search, PR B: the model registry, switching without a lexical gap, what partial coverage costs (RFC 0007 §18)
 
