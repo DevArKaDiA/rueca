@@ -1002,6 +1002,13 @@ instance = "psf__requests-2317"
 # history). Existing clones keep their mode.
 [corpus]
 shallow = true
+# Repositories that moved on GitHub after they were pinned: the manifest id
+# (instance ids, scorecard keys, the clone directory) stays, only the clone
+# URL changes, and every pinned commit must exist at the new place.
+# calogica/dbt-date returns 404 since 2026-12; the project is
+# godatadriven/dbt-date (the dbt hub package godatadriven/dbt_date), which
+# holds all eight pinned base and merge commits.
+moved = { "calogica/dbt-date" = "godatadriven/dbt-date" }
 
 # ---------------------------------------------------------------- languages
 # Adding a language is data (bench/README.md, "Adding a language"). A family

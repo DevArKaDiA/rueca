@@ -30,6 +30,13 @@ def repo_dir(repo: str) -> Path:
     return REPOS_DIR / repo.replace("/", "__")
 
 
+def clone_url(repo: str) -> str:
+    """Where a manifest repository is fetched from: GitHub, at its new
+    place when it moved (manifest `[corpus] moved`); the id stays."""
+    moved = load_manifest().get("corpus", {}).get("moved", {})
+    return f"https://github.com/{moved.get(repo, repo)}.git"
+
+
 def _shallow_wanted(repo: str) -> bool:
     cfg = load_manifest().get("corpus", {}).get("shallow", False)
     return cfg is True or (isinstance(cfg, list) and repo in cfg)
@@ -50,7 +57,7 @@ def ensure_clone(repo: str) -> Path:
             path.mkdir(parents=True, exist_ok=True)
             run(["git", "init", "--quiet", str(path)], timeout=60, check=True)
             for cmd in (
-                ["git", "remote", "add", "origin", f"https://github.com/{repo}.git"],
+                ["git", "remote", "add", "origin", clone_url(repo)],
                 ["git", "config", "remote.origin.promisor", "true"],
                 ["git", "config", "remote.origin.partialclonefilter", "blob:none"],
                 ["git", "config", "extensions.partialClone", "origin"],
@@ -66,7 +73,7 @@ def ensure_clone(repo: str) -> Path:
                 "--quiet",
                 "--filter=blob:none",
                 "--no-checkout",
-                f"https://github.com/{repo}.git",
+                clone_url(repo),
                 str(path),
             ],
             timeout=1800,
@@ -81,6 +88,8 @@ def ensure_commit(repo: str, commit: str) -> None:
         if run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], cwd=path).rc == 0:
             return
         log(f"fetch {repo}@{commit[:10]}")
+        # a clone made before its repository moved fetches from the new place
+        run(["git", "remote", "set-url", "origin", clone_url(repo)], cwd=path, timeout=60, check=True)
         depth = ["--depth=1"] if is_shallow(path) else []
         run(["git", "fetch", "--quiet", *depth, "--filter=blob:none", "origin", commit], cwd=path, timeout=900, check=True)
 
