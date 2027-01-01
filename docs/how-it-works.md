@@ -2394,10 +2394,15 @@ Another model is one more entry in `src/presets.rs`, or no code at all
 
 **Converting an encoder.** The CodeRankEmbed, granite and MiniLM files are
 conversions made with llama.cpp's own converter at the commit `llama-cpp-2`
-vendors (`d81235049384`), byte for byte reproducible. They are **not
-published yet**, so those presets are `unavailable`: `rueca models pull`
-says so, and `rueca models import` registers a local conversion after
-checking its sha256.
+vendors (`d81235049384`), byte for byte reproducible. They are published
+as release assets of
+[`DevArKaDiA/rueca-models`](https://github.com/DevArKaDiA/rueca-models),
+one immutable tag per file, each with its `.sha256` and the upstream
+license and attribution (MIT for CodeRankEmbed, Apache-2.0 for granite and
+MiniLM). `rueca models pull` downloads them like any other preset. That
+repository's `convert.sh` rebuilds the four files and checks each sha256.
+By hand, for one model, the steps are below; `rueca models import`
+registers a file made this way without downloading it.
 
 ```sh
 # nomic-ai/CodeRankEmbed at revision 3c4b60807d71f79b43f3c4363786d9493691f8b1
@@ -2486,7 +2491,7 @@ file, `qwen3-0.6b-q8`).
 rueca index . --embed                 # index with symbol vectors (default preset)
 rueca models list                     # the catalogue: role, tier, CPU tokens/s, status, what the cache holds
 rueca models pull qwen3-0.6b-q8       # download and verify
-rueca models import minilm-l6-22m all-MiniLM-L6-v2-F16.gguf   # register a local conversion
+rueca models import minilm-l6-22m all-MiniLM-L6-v2-F16.gguf   # register a local copy (checked against the pinned sha256)
 rueca models path qwen3-0.6b-q8       # where the file lives
 rueca models rm qwen3-0.6b-f16
 rueca vectors gc --dry-run            # vector cache directories no snapshot uses

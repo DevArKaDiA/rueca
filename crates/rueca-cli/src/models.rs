@@ -23,7 +23,8 @@ pub enum ModelsCommand {
         preset: Option<String>,
     },
     /// Register a local file as a model's weights: its sha256 must be the
-    /// pinned one. For a preset whose conversion is not published yet.
+    /// pinned one. For a file made or fetched offline, or a preset whose
+    /// download is not published.
     Import {
         /// Preset or custom model.
         preset: String,

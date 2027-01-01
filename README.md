@@ -382,8 +382,9 @@ RUECA_EMBED_MODEL=/models/mine.gguf rueca index --embed    # your own GGUF embed
 
 CPU tokens/s on an Apple M4 Pro, 9 threads; quality is hybrid search on
 the S1 calibration split (193 instances) with the issue text as the
-question. ¹ A conversion made by Rueca that is not published yet: build
-it with llama.cpp's converter and register it with `rueca models import`
+question. ¹ A conversion made by Rueca with llama.cpp's converter,
+published in [`DevArKaDiA/rueca-models`](https://github.com/DevArKaDiA/rueca-models)
+with the upstream license; `rueca models pull` downloads it
 ([how it works, §10](docs/how-it-works.md#10-embeddings-rfc-0007)).
 
 - **Your own model.** `RUECA_EMBED_MODEL` is a local GGUF file (or an

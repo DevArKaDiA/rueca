@@ -132,3 +132,18 @@ reads:
 
   This product includes software developed at
   The Apache Software Foundation (http://www.apache.org/).
+
+Model weights redistributed by the Rueca project
+------------------------------------------------
+No model weights are in this repository or in the Rueca binaries. The GGUF
+conversions that `rueca models pull` downloads for the presets coderank-137m,
+coderank-137m-q8, granite-small-47m and minilm-l6-22m are published as release
+assets of https://github.com/DevArKaDiA/rueca-models, each with its upstream
+license text and attribution:
+
+  CodeRankEmbed (nomic-ai/CodeRankEmbed), MIT License.
+  granite-embedding-small-english-r2 (Granite Embedding Team, IBM), Apache License 2.0.
+  all-MiniLM-L6-v2 (sentence-transformers), Apache License 2.0.
+
+The Qwen3-Embedding presets (Apache-2.0) and jina-v2-base-code-161m
+(Apache-2.0) download their files from their publishers on Hugging Face.
