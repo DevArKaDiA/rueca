@@ -1,4 +1,5 @@
-//! The canonical text of a symbol (RFC 0007 §5.2), text builder version
+//! The canonical text of a symbol (RFC 0007 §5.2): what its vector embeds
+//! and what the reranker reads. Text builder version
 //! [`TEXT_BUILDER_VERSION`], the format of the bench's vector arm
 //! (`bench/src/rueca_bench/arms/vector.py`):
 //!

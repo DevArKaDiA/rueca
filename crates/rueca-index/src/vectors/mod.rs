@@ -46,7 +46,9 @@
 
 pub mod gc;
 pub mod progress;
-pub mod text;
+/// The canonical text builder, which lives in `rueca-segment` so that a
+/// query can rebuild a symbol's text (the reranker stage).
+pub use rueca_segment::canonical as text;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
