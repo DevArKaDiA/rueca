@@ -462,6 +462,39 @@ uv run --project bench rueca-bench presets --json presets.json
   symbols/s for symbols of that size. The rows name the host's CPU and
   usable cores, and are never gated.
 
+### The reranker stage (RFC 0007 §7.5)
+
+The stage is off by default and the deployer's to turn on; the bench
+reports what it gives and what it costs, and gates neither.
+
+```sh
+# The baselines the reranked runs pair against.
+uv run --project bench rueca-bench run --arm grep,rueca,rueca-hybrid --suite s1 --split calibration
+# The same rankings with their first 50 candidates reranked (lexical and hybrid).
+RUECA_BENCH_RERANK=1 uv run --project bench rueca-bench run --arm rueca-lexical,rueca-hybrid --suite s1 --split calibration
+# Another K, another reranker.
+RUECA_BENCH_RERANK=custom:judge RUECA_BENCH_RERANK_K=20 uv run --project bench rueca-bench run --arm rueca-hybrid --suite s1 --split calibration
+# With against without, paired per instance.
+uv run --project bench rueca-bench compare --base rueca-hybrid:qwen3-0.6b-q8-a0.5-n100-minmax --arms rueca-hybrid:qwen3-0.6b-q8-a0.5-n100-minmax-rr50
+uv run --project bench rueca-bench compare --base rueca --arms rueca-lexical:rr50
+# What a reranked call costs on a warm server (CPU, the default 4 threads).
+python3 -I bench/scripts/rerank_latency.py --bin target/release/rueca --served PATH --queries 40
+```
+
+- **`RUECA_BENCH_RERANK`** (`1`: the first reranker, `qwen3-reranker-0.6b-q8`;
+  or a reranker preset) and **`RUECA_BENCH_RERANK_K`** (default 50) apply
+  to the arms named with their mode: `rueca-hybrid`, `rueca-semantic` and
+  `rueca-lexical`, which is the lexical ranking reranked. The plain
+  `rueca` arm ignores them. Outputs go to `…-rr50` and
+  `rueca-lexical/rr50`.
+- The reranker's weights must be in the model cache (`rueca models
+  import`, `docs/how-it-works.md` §10): the run stops before its first
+  instance when they are not, because a binary whose reranker cannot load
+  answers in first-stage order.
+- Quality does not depend on where the reranker runs, so a quality run
+  may use a GPU (`RUECA_EMBED_QUERY_BACKEND=auto` in the environment);
+  `rerank_latency.py` is what measures the CPU.
+
 ### Sharing a cache between checkouts
 
 `RUECA_BENCH_CACHE` moves the whole cache. `RUECA_BENCH_SHARED_CACHE` points at

@@ -155,6 +155,19 @@ def test_preflight_needs_weights(hybrid_env, clean_env):
         RuecaArm(config=RuecaConfig(mode="hybrid")).preflight()
 
 
+def test_a_reranked_run_needs_the_rerankers_weights(hybrid_env, clean_env):
+    """A binary whose reranker cannot load answers in first-stage order:
+    the run stops before it measures that as a reranked ranking."""
+    lexical = RuecaConfig(mode="lexical", rerank="qwen3-reranker-0.6b-q8")
+    with pytest.raises(RuntimeError, match="rueca models import qwen3-reranker-0.6b-q8"):
+        RuecaArm(config=lexical).preflight()
+    weights = hybrid_env / "models" / "qwen3-reranker-0.6b-q8"
+    weights.mkdir(parents=True)
+    (weights / "weights.gguf").write_text("w")
+    RuecaArm(config=lexical).preflight()
+    RuecaArm(config=RuecaConfig(mode="hybrid", rerank="qwen3-reranker-0.6b-q8")).preflight()
+
+
 def test_parse_alphas():
     assert sweep_mod.parse_alphas("0,0.1,...,1") == [round(i / 10, 10) for i in range(11)]
     assert sweep_mod.parse_alphas("0.2, 0.8") == [0.2, 0.8]

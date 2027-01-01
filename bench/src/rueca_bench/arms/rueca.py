@@ -432,7 +432,14 @@ class RuecaArm(Arm):
     def preflight(self) -> None:
         """Non-lexical modes: the binary must index with `--embed` and the
         preset's weights must be on disk, before any instance runs (a
-        failed index is recorded and never retried)."""
+        failed index is recorded and never retried). A reranked run: the
+        reranker's weights too, since a binary whose reranker cannot load
+        answers in first-stage order and the run would measure nothing."""
+        if self.config.rerank and not self.config.rerank.startswith("remote:"):
+            res = run([self.bin, "models", "path", self.config.rerank], timeout=30, env=self.config.env())
+            weights = Path(res.stdout.strip()) if res.rc == 0 and res.stdout.strip() else None
+            if weights is None or not weights.exists():
+                raise RuntimeError(f"no weights for the reranker {self.config.rerank} under {rueca_model_dir()}: register them with `rueca models import {self.config.rerank} <file>` (or set RUECA_MODEL_DIR)")
         if not self.config.embeds:
             return
         res = run([self.bin, "index", "--help"], timeout=30)
